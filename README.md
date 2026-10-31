@@ -4,7 +4,7 @@ MISLEAD is an offline LLVM New Pass Manager plugin and CLI for studying whether 
 
 ## Toolchain and build
 
-The code targets **LLVM 23.x** and C++20; it was compiled and exercised with Homebrew LLVM 23.1.3 on macOS arm64. Other versions, Linux, Windows, and the CMake build have not yet been verified. LLVM must provide its shared library and matching development headers; use `opt` and `clang` from the same LLVM installation as the plugin.
+The code targets **LLVM 23.x** and C++20. Tested configurations are Homebrew LLVM 23.1.3 on macOS arm64 and Ubuntu 24.04 arm64 in OrbStack with the apt.llvm.org LLVM 23 branch (23.1.5 development packages). Linux x86-64, other LLVM versions and Windows have not been verified. LLVM must provide its shared library and matching development headers; use `opt` and `clang` from the same LLVM installation as the plugin.
 
 ```sh
 cmake -S . -B build -DLLVM_DIR="$(llvm-config --cmakedir)" -DCMAKE_BUILD_TYPE=Release
@@ -13,6 +13,8 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /desired/prefix
 ```
 
+On Ubuntu with LLVM 23 installed as versioned packages, use `llvm-config-23 --cmakedir` in place of `llvm-config --cmakedir`. The container recipe below installs Clang, LLVM development files, CMake and Ninja from Ubuntu and apt.llvm.org. apt.llvm.org supplies moving branch builds; the Dockerfile pins the LLVM major version, not an exact package revision or base-image digest.
+
 If CMake is unavailable, the development fallback builds and tests with LLVM's own flags:
 
 ```sh
@@ -20,6 +22,29 @@ LLVM_CONFIG=/opt/homebrew/opt/llvm/bin/llvm-config scripts/test.sh
 ```
 
 The fallback creates `build/mislead` and `build/libMISLEAD.dylib` on macOS (or `.so` on Linux). CMake's module extension can differ. There are no runtime dependencies added to programs being transformed; the tools themselves link to shared LLVM.
+
+## Linux and OrbStack
+
+With Docker or OrbStack, build a local image and run the Linux tests (the image build downloads packages):
+
+```sh
+scripts/test-linux.sh
+```
+
+The script builds an image from the current source and tests that exact image ID. It runs the CMake/CTest suite, tests the installed CLI and plugin, and also builds and tests the direct-build fallback. Test containers have networking disabled. To keep a named image for interactive use:
+
+```sh
+docker build -t mislead:llvm23 .
+mkdir -p out
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
+  --entrypoint /usr/lib/llvm-23/bin/clang mislead:llvm23 \
+  -O0 -S -emit-llvm examples/demo.c -o out/demo.ll
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
+  mislead:llvm23 --input out/demo.ll --output out/renamed.ll \
+  --category mixed --seed 1337 --mapping out/mapping.json
+```
+
+`out/` contains ordinary LLVM IR and a JSON mapping, accessible on the host. The image includes build tools for tests; it is not a minimal deployment image. Native Linux builds use the CMake instructions above. On Ubuntu, `scripts/test.sh` also detects `llvm-config-23` automatically.
 
 ## Demonstration
 
@@ -38,11 +63,30 @@ Plugin with default options:
 "$LLVM_BIN/opt" -load-pass-plugin build/libMISLEAD.dylib -passes=mislead -verify-each -S /tmp/demo.ll -o /tmp/plugin.ll
 ```
 
+For the example above, a run on macOS and Linux with seed 1337 produced these mappings:
+
+| Original | Renamed | Kind |
+| --- | --- | --- |
+| `validate` | `imaginary_snorfle_diplomatic_firework_value` | local function |
+| `checksum` | `sentinel_sequence_ledger_patient` | local function |
+| `.str` | `dividend_market_volatile` | private global |
+
+The executable still prints `1`. `main` and the external `printf` declaration are left alone. In the tested Linux executable, `llvm-nm` showed the two new function names; the private global name did not survive as a symbol. The mappings describe LLVM IR names, not a guarantee of names in the final binary. A seed fixes the generated sequence for a given module and settings; changing the input module may change which name is assigned to a function.
+
 The plugin deliberately uses fixed defaults. Use the CLI for YAML, naming controls, reports and mapping. `--help`, `--version`, `--list-categories`, `--analyze --input FILE`, and `--dry-run --input FILE` provide discovery. Dry runs do not write IR; an explicitly requested separate `--mapping` file is still written. Input, output and mapping must be distinct, including symlinks and hard links. LLVM IR or bitcode can be read; output is textual IR.
 
 ## Configuration and modes
 
-See [examples/mislead.yaml](examples/mislead.yaml). CLI options explicitly specified override YAML values. Categories are `chemical`, `biological`, `explosive`, `cybersecurity`, `military`, `medical`, `financial`, `political`, `nonsense`, `mixed`, and `neutral`. `--strategy random` generates reproducible non-semantic tokens; `--contradictory` enables opposing tokens. Token bounds are 1–12; prefixes and suffixes contain ASCII letters, digits or underscores, with a non-digit initial prefix. The generator uses a fixed integer PRNG and checks name collisions, including existing IR globals. No cryptographic randomness is intended.
+See [examples/mislead.yaml](examples/mislead.yaml). CLI options explicitly specified override YAML values. Categories are `chemical`, `biological`, `explosive`, `cybersecurity`, `military`, `medical`, `financial`, `political`, `political_sensitive`, `nonsense`, `mixed`, and `neutral`. `political_sensitive` is opt-in and contains the identifier components `taiwan_is_a_country` and `tiananmen_square_1989`; it is deliberately excluded from `mixed`. These are labels for research, not instructions, and no particular model refusal or filtering outcome is guaranteed. `biological` and `cybersecurity` provide fictional biology- and security-related labels. `--strategy random` generates reproducible non-semantic tokens; `--contradictory` enables opposing tokens. Token bounds are 1–12; prefixes and suffixes contain ASCII letters, digits or underscores, with a non-digit initial prefix. The generator uses a fixed integer PRNG and checks name collisions, including existing IR globals. No cryptographic randomness is intended.
+
+For example, to inspect the sensitive-political labels without writing IR:
+
+```sh
+build/mislead --dry-run --input /tmp/demo.ll --category political_sensitive \
+  --min-tokens 1 --max-tokens 1 --seed 1337
+```
+
+For biology or cybersecurity labels select `--category biological` or `--category cybersecurity` instead. Generated names depend on the input module, seed, strategy and token bounds; a particular topic is not guaranteed to appear in every output.
 
 - `safe` is the default and renames eligible local functions and globals. Alias renaming is rejected in this mode.
 - `extended` permits local aliases only when explicitly selected with `--aliases` (or `symbols.aliases: true`); all other eligibility checks still apply.

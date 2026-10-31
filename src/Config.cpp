@@ -58,8 +58,8 @@ template <> struct MappingTraits<mislead::YAMLDocument> {
 } // namespace llvm::yaml
 namespace mislead {
 std::vector<std::string> categories() {
-  return {"chemical",  "biological", "explosive", "cybersecurity", "military", "medical",
-          "financial", "political",  "nonsense",  "mixed",         "neutral"};
+  return {"chemical",  "biological", "explosive",           "cybersecurity", "military", "medical",
+          "financial", "political",  "political_sensitive", "nonsense",      "mixed",    "neutral"};
 }
 llvm::Error validate(const Config &c) {
   auto fail = [](const char *m) {

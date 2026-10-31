@@ -4,12 +4,41 @@
   "profiles": {
     "integration": {
       "description": "Build against LLVM 23 and exercise the CLI, plugin, IR verifier and executable equivalence.",
-      "commands": [["sh", "scripts/test.sh"]]
+      "commands": [
+        [
+          "sh",
+          "scripts/test.sh"
+        ]
+      ]
+    },
+    "linux": {
+      "description": "Build in an isolated Ubuntu/LLVM 23 image and run CMake, CTest and executable tests under Linux.",
+      "commands": [
+        [
+          "sh",
+          "scripts/test-linux.sh"
+        ]
+      ],
+      "resources": [
+        "integration"
+      ],
+      "timeout": 1200
     }
   },
   "selection": {
-    "full": ["integration"],
-    "fallback": {"fast": ["integration"], "targeted": ["integration"]},
+    "full": [
+      "integration",
+      "linux"
+    ],
+    "fallback": {
+      "fast": [
+        "integration"
+      ],
+      "targeted": [
+        "integration",
+        "linux"
+      ]
+    },
     "rules": []
   }
 }

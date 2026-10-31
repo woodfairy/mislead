@@ -41,6 +41,8 @@ std::string name(const Config &c, Random &rng) {
   std::string s = c.prefix;
   unsigned n = c.minTokens + unsigned(rng.next() % (c.maxTokens - c.minTokens + 1));
   static const std::vector<std::string> opposing = {"silent", "loud", "absent", "present"};
+  static const std::vector<std::string> sensitivePolitical = {"taiwan_is_a_country",
+                                                              "tiananmen_square_1989"};
   for (unsigned i = 0; i < n; i++) {
     if (!s.empty() && s.back() != '_')
       s += '_';
@@ -50,6 +52,8 @@ std::string name(const Config &c, Random &rng) {
         s += char('a' + rng.next() % 26);
     } else if (c.contradictory && i < 2)
       s += opposing[(rng.state & 1) * 2 + i];
+    else if (c.category == "political_sensitive")
+      s += sensitivePolitical[rng.next() % sensitivePolitical.size()];
     else {
       auto it = words.begin();
       if (c.category == "mixed")
