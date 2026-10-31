@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "needs_review": false,
+  "profiles": {
+    "integration": {
+      "description": "Build against LLVM 23 and exercise the CLI, plugin, IR verifier and executable equivalence.",
+      "commands": [["sh", "scripts/test.sh"]]
+    }
+  },
+  "selection": {
+    "full": ["integration"],
+    "fallback": {"fast": ["integration"], "targeted": ["integration"]},
+    "rules": []
+  }
+}

@@ -1,0 +1,16 @@
+mislead:
+  enabled: true
+  seed: 1337
+  mode: safe
+  symbols:
+    functions: true
+    globals: true
+    aliases: false
+  naming:
+    strategy: semantic
+    category: mixed
+    min_tokens: 2
+    max_tokens: 5
+    prefix: ""
+    suffix: ""
+    contradictory: false
