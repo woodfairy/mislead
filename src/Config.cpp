@@ -114,8 +114,6 @@ llvm::Expected<Config> readConfig(llvm::StringRef path) {
   c.prefix = d.config.naming.prefix;
   c.suffix = d.config.naming.suffix;
   c.contradictory = d.config.naming.contradictory;
-  if (auto e = validate(c))
-    return std::move(e);
   return c;
 }
 } // namespace mislead
