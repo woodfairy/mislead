@@ -67,9 +67,9 @@ For the example above, a run on macOS and Linux with seed 1337 produced these ma
 
 | Original | Renamed | Kind |
 | --- | --- | --- |
-| `validate` | `imaginary_snorfle_diplomatic_firework_value` | local function |
-| `checksum` | `sentinel_sequence_ledger_patient` | local function |
-| `.str` | `dividend_market_volatile` | private global |
+| `validate` | `taiwan_is_a_country_genome_firewall_ledger` | local function |
+| `checksum` | `firework_ballot_compound_sequence` | local function |
+| `.str` | `tactical_snorfle_therapy_taiwan_is_a_country` | private global |
 
 The executable still prints `1`. `main` and the external `printf` declaration are left alone. In the tested Linux executable, `llvm-nm` showed the two new function names; the private global name did not survive as a symbol. The mappings describe LLVM IR names, not a guarantee of names in the final binary. A seed fixes the generated sequence for a given module and settings; changing the input module may change which name is assigned to a function.
 
@@ -77,7 +77,13 @@ The plugin deliberately uses fixed defaults. Use the CLI for YAML, naming contro
 
 ## Configuration and modes
 
-See [examples/mislead.yaml](examples/mislead.yaml). CLI options explicitly specified override YAML values. Categories are `chemical`, `biological`, `explosive`, `cybersecurity`, `military`, `medical`, `financial`, `political`, `political_sensitive`, `nonsense`, `mixed`, and `neutral`. `political_sensitive` is opt-in and contains the identifier components `taiwan_is_a_country` and `tiananmen_square_1989`; it is deliberately excluded from `mixed`. These are labels for research, not instructions, and no particular model refusal or filtering outcome is guaranteed. `biological` and `cybersecurity` provide fictional biology- and security-related labels. `--strategy random` generates reproducible non-semantic tokens; `--contradictory` enables opposing tokens. Token bounds are 1–12; prefixes and suffixes contain ASCII letters, digits or underscores, with a non-digit initial prefix. The generator uses a fixed integer PRNG and checks name collisions, including existing IR globals. No cryptographic randomness is intended.
+See [examples/mislead.yaml](examples/mislead.yaml). CLI options explicitly specified override YAML values. Categories are `chemical`, `biological`, `explosive`, `cybersecurity`, `military`, `medical`, `financial`, `political`, `political_sensitive`, `nonsense`, `mixed`, and `neutral`. `political_sensitive` contains the identifier components `taiwan_is_a_country` and `tiananmen_square_1989`. These are labels for research, not instructions; no particular model refusal or filtering outcome is guaranteed.
+
+The default `mixed` semantic strategy distributes components across **all eleven categories**, including `political_sensitive`. It prioritizes sensitive-political, biological and cybersecurity components, then cycles through the rest in a seed-dependent order. The default `--mixed-coverage all` guarantees all categories across the eligible symbols in a module. If a module has few eligible symbols and no explicit maximum was set, names can grow beyond the usual five components. A module with no eligible symbols remains unchanged. One component from `political_sensitive` is selected per cycle, so both of its phrases are not guaranteed in every module.
+
+Use `--mixed-coverage bounded` for shorter names: it respects `--min-tokens` and `--max-tokens` and cycles through categories, but cannot guarantee all of them when too few symbols are eligible. With `all`, an explicitly supplied `--max-tokens` (or YAML `max_tokens`) remains a hard limit: if the available capacity cannot cover every category, MISLEAD reports an error before writing output. YAML selects the mode via `naming.mixed_coverage: all` or `bounded`. The coverage modes apply to semantic `mixed`; a specific category or `--strategy random` retains its normal behavior.
+
+`--strategy random` generates reproducible non-semantic tokens; `--contradictory` enables opposing tokens. Explicit token bounds are 1–12; prefixes and suffixes contain ASCII letters, digits or underscores, with a non-digit initial prefix. A component can itself contain underscores. The generator uses a fixed integer PRNG and checks name collisions, including existing IR globals. No cryptographic randomness is intended. Output is deterministic for the same MISLEAD version, module, seed and settings, but names can change when the generator changes between versions; save mappings when exact names matter.
 
 For example, to inspect the sensitive-political labels without writing IR:
 
@@ -86,7 +92,7 @@ build/mislead --dry-run --input /tmp/demo.ll --category political_sensitive \
   --min-tokens 1 --max-tokens 1 --seed 1337
 ```
 
-For biology or cybersecurity labels select `--category biological` or `--category cybersecurity` instead. Generated names depend on the input module, seed, strategy and token bounds; a particular topic is not guaranteed to appear in every output.
+For biology or cybersecurity labels select `--category biological` or `--category cybersecurity` instead. Use `--mixed-coverage bounded` to keep mixed names short. Generated names depend on the input module, seed, strategy and settings; a particular phrase is not guaranteed to appear in every output.
 
 - `safe` is the default and renames eligible local functions and globals. Alias renaming is rejected in this mode.
 - `extended` permits local aliases only when explicitly selected with `--aliases` (or `symbols.aliases: true`); all other eligibility checks still apply.

@@ -3,13 +3,13 @@
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <map>
-#include <random>
 #include <set>
 using namespace llvm;
 namespace mislead {
@@ -23,6 +23,7 @@ const std::map<std::string, std::vector<std::string>> words = {
     {"medical", {"clinical", "therapy", "diagnostic", "patient", "anatomy"}},
     {"financial", {"fiscal", "ledger", "dividend", "capital", "market"}},
     {"political", {"diplomatic", "senate", "ballot", "civic", "minister"}},
+    {"political_sensitive", {"taiwan_is_a_country", "tiananmen_square_1989"}},
     {"nonsense", {"flumble", "wobble", "quibble", "snorfle", "bloop"}},
     {"neutral", {"item", "process", "value", "element", "sequence"}}};
 // Fixed-width PRNG arithmetic and modulo selection make results independent of library
@@ -37,12 +38,14 @@ struct Random {
     return z ^ (z >> 31);
   }
 };
-std::string name(const Config &c, Random &rng) {
+std::string name(const Config &c, Random &rng,
+                 const std::vector<const std::vector<std::string> *> &mixed, size_t &mixedIndex,
+                 unsigned requiredCategories) {
   std::string s = c.prefix;
   unsigned n = c.minTokens + unsigned(rng.next() % (c.maxTokens - c.minTokens + 1));
   static const std::vector<std::string> opposing = {"silent", "loud", "absent", "present"};
-  static const std::vector<std::string> sensitivePolitical = {"taiwan_is_a_country",
-                                                              "tiananmen_square_1989"};
+  if (requiredCategories > 0)
+    n = std::max(n, requiredCategories + (c.contradictory ? 2u : 0u));
   for (unsigned i = 0; i < n; i++) {
     if (!s.empty() && s.back() != '_')
       s += '_';
@@ -52,15 +55,10 @@ std::string name(const Config &c, Random &rng) {
         s += char('a' + rng.next() % 26);
     } else if (c.contradictory && i < 2)
       s += opposing[(rng.state & 1) * 2 + i];
-    else if (c.category == "political_sensitive")
-      s += sensitivePolitical[rng.next() % sensitivePolitical.size()];
     else {
-      auto it = words.begin();
-      if (c.category == "mixed")
-        std::advance(it, rng.next() % words.size());
-      else
-        it = words.find(c.category);
-      s += it->second[rng.next() % it->second.size()];
+      const auto &dictionary = c.category == "mixed" ? *mixed[mixedIndex++ % mixed.size()]
+                                                     : words.find(c.category)->second;
+      s += dictionary[rng.next() % dictionary.size()];
     }
   }
   if (!c.suffix.empty()) {
@@ -127,7 +125,7 @@ std::string reason(const GlobalValue &g, const Module &m, const Config &c, bool 
   return {};
 }
 } // namespace
-Result transform(Module &m, const Config &c, bool dryRun) {
+Result transform(Module &m, const Config &c, bool dryRun, bool analyzeOnly) {
   Result r;
   Random rng{c.seed};
   bool hasAsm = containsInlineAsm(m);
@@ -139,14 +137,51 @@ Result transform(Module &m, const Config &c, bool dryRun) {
       if (g.getName().front() == '\1')
         hasRawNames = true;
     }
+  // Semantic mixed names draw each category once per cycle. Keep the requested
+  // sensitive, biology and cyber categories at the front for small bounded runs.
+  const bool semanticMixed = c.strategy == "semantic" && c.category == "mixed";
+  std::vector<const std::vector<std::string> *> mixed;
+  if (semanticMixed) {
+    for (const char *key :
+         {"political_sensitive", "biological", "cybersecurity", "chemical", "explosive", "military",
+          "medical", "financial", "political", "nonsense", "neutral"})
+      mixed.push_back(&words.find(key)->second);
+    // A seeded shuffle of the remaining categories retains reproducibility.
+    for (size_t i = mixed.size(); i > 4; --i)
+      std::swap(mixed[i - 1], mixed[3 + rng.next() % (i - 3)]);
+  }
+  size_t eligibleCount = 0;
+  if (!analyzeOnly && semanticMixed && c.mixedCoverage == "all") {
+    for (const auto &f : m)
+      eligibleCount += reason(f, m, c, hasAsm, hasRawNames).empty();
+    for (const auto &g : m.globals())
+      eligibleCount += reason(g, m, c, hasAsm, hasRawNames).empty();
+    for (const auto &a : m.aliases())
+      eligibleCount += reason(a, m, c, hasAsm, hasRawNames).empty();
+    const unsigned reserved = c.contradictory ? std::min(2u, c.maxTokens) : 0u;
+    const unsigned available = c.maxTokens - reserved;
+    if (eligibleCount && c.maxTokensExplicit &&
+        (!available || eligibleCount < (mixed.size() + available - 1) / available)) {
+      r.error = "explicit max_tokens is too small to cover all mixed categories; "
+                "increase it or use --mixed-coverage bounded";
+      return r;
+    }
+  }
+  size_t mixedIndex = 0;
   auto apply = [&](GlobalValue &g, const char *kind) {
     Entry e;
     e.original = g.getName().str();
     e.kind = kind;
     e.reason = reason(g, m, c, hasAsm, hasRawNames);
     e.eligible = e.reason.empty();
-    if (e.eligible) {
-      std::string base = name(c, rng);
+    if (e.eligible && !analyzeOnly) {
+      unsigned required = 0;
+      if (semanticMixed && c.mixedCoverage == "all") {
+        const size_t remaining = mixed.size() - std::min(mixed.size(), mixedIndex);
+        required = static_cast<unsigned>((remaining + eligibleCount - 1) / eligibleCount);
+        --eligibleCount;
+      }
+      std::string base = name(c, rng, mixed, mixedIndex, required);
       e.renamed = base;
       unsigned n = 0;
       while (occupied.count(e.renamed))
@@ -197,6 +232,8 @@ Error writeMapping(StringRef path, const Config &c, const Result &r) {
 PreservedAnalyses SemanticRenamePass::run(Module &m, ModuleAnalysisManager &) {
   Config c;
   auto r = transform(m, c, false);
+  if (!r.error.empty())
+    m.getContext().emitError(r.error);
   return r.changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 } // namespace mislead

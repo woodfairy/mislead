@@ -10,7 +10,8 @@ mislead:
     strategy: semantic
     category: mixed
     min_tokens: 2
-    max_tokens: 5
+    # Set max_tokens explicitly only to enforce a hard upper bound.
+    mixed_coverage: all
     prefix: ""
     suffix: ""
     contradictory: false

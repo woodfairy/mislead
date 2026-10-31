@@ -15,6 +15,8 @@ cl::opt<std::string> output("output", cl::desc("Output LLVM IR"));
 cl::opt<std::string> config("config", cl::desc("YAML configuration"));
 cl::opt<std::string> mode("mode", cl::desc("safe, extended, or experimental"));
 cl::opt<std::string> category("category", cl::desc("Semantic category"));
+cl::opt<std::string> mixedCoverage("mixed-coverage",
+                                   cl::desc("all or bounded mixed-category coverage"));
 cl::opt<std::string> strategy("strategy", cl::desc("semantic or random"));
 cl::opt<std::string> prefix("prefix", cl::desc("Identifier prefix"));
 cl::opt<std::string> suffix("suffix", cl::desc("Identifier suffix"));
@@ -50,6 +52,8 @@ int main(int argc, char **argv) {
     c.mode = mode;
   if (category.getNumOccurrences())
     c.category = category;
+  if (mixedCoverage.getNumOccurrences())
+    c.mixedCoverage = mixedCoverage;
   if (strategy.getNumOccurrences())
     c.strategy = strategy;
   if (prefix.getNumOccurrences())
@@ -60,8 +64,10 @@ int main(int argc, char **argv) {
     c.seed = seed;
   if (minTokens.getNumOccurrences())
     c.minTokens = minTokens;
-  if (maxTokens.getNumOccurrences())
+  if (maxTokens.getNumOccurrences()) {
     c.maxTokens = maxTokens;
+    c.maxTokensExplicit = true;
+  }
   if (aliases.getNumOccurrences())
     c.aliases = aliases;
   if (contradictory.getNumOccurrences())
@@ -98,7 +104,12 @@ int main(int argc, char **argv) {
     diagnostic.print(argv[0], errs());
     return 1;
   }
-  auto result = mislead::transform(*module, c, dry || analyze);
+  const bool analysisOnly = analyze && !dry;
+  auto result = mislead::transform(*module, c, dry || analyze, analysisOnly);
+  if (!result.error.empty()) {
+    errs() << "configuration: " << result.error << "\n";
+    return 1;
+  }
   if (dry || analyze)
     for (const auto &e : result.entries) {
       outs() << e.kind << ' ' << e.original << ": ";
@@ -114,11 +125,17 @@ int main(int argc, char **argv) {
     errs() << "invalid output module\n";
     return 1;
   }
-  if (!mapping.empty())
-    if (auto e = mislead::writeMapping(mapping, c, result)) {
+  if (!mapping.empty()) {
+    auto plan = analysisOnly ? mislead::transform(*module, c, true) : result;
+    if (!plan.error.empty()) {
+      errs() << "configuration: " << plan.error << "\n";
+      return 1;
+    }
+    if (auto e = mislead::writeMapping(mapping, c, plan)) {
       logAllUnhandledErrors(std::move(e), errs(), "mapping: ");
       return 1;
     }
+  }
   if (!(dry || analyze)) {
     std::error_code ec;
     raw_fd_ostream out(output, ec, sys::fs::OF_Text);

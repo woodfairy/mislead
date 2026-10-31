@@ -3,6 +3,7 @@
 #include "llvm/Support/YAMLTraits.h"
 #include <algorithm>
 #include <cctype>
+#include <optional>
 
 namespace mislead {
 struct Symbols {
@@ -10,8 +11,9 @@ struct Symbols {
 };
 struct Naming {
   bool contradictory = false;
-  unsigned minTokens = 2, maxTokens = 5;
-  std::string strategy = "semantic", category = "mixed", prefix, suffix;
+  unsigned minTokens = 2;
+  std::optional<unsigned> maxTokens;
+  std::string strategy = "semantic", category = "mixed", prefix, suffix, mixedCoverage = "all";
 };
 struct YAMLConfig {
   bool enabled = true;
@@ -41,6 +43,7 @@ template <> struct MappingTraits<mislead::Naming> {
     io.mapOptional("prefix", n.prefix);
     io.mapOptional("suffix", n.suffix);
     io.mapOptional("contradictory", n.contradictory);
+    io.mapOptional("mixed_coverage", n.mixedCoverage);
   }
 };
 template <> struct MappingTraits<mislead::YAMLConfig> {
@@ -70,6 +73,8 @@ llvm::Error validate(const Config &c) {
     return fail("unknown category; use --list-categories");
   if (c.strategy != "semantic" && c.strategy != "random")
     return fail("strategy must be semantic or random");
+  if (c.mixedCoverage != "all" && c.mixedCoverage != "bounded")
+    return fail("mixed_coverage must be all or bounded");
   if (c.mode != "safe" && c.mode != "extended" && c.mode != "experimental")
     return fail("mode must be safe, extended, or experimental");
   if (c.mode == "safe" && c.aliases)
@@ -110,7 +115,9 @@ llvm::Expected<Config> readConfig(llvm::StringRef path) {
   c.strategy = d.config.naming.strategy;
   c.category = d.config.naming.category;
   c.minTokens = d.config.naming.minTokens;
-  c.maxTokens = d.config.naming.maxTokens;
+  c.maxTokens = d.config.naming.maxTokens.value_or(5);
+  c.maxTokensExplicit = d.config.naming.maxTokens.has_value();
+  c.mixedCoverage = d.config.naming.mixedCoverage;
   c.prefix = d.config.naming.prefix;
   c.suffix = d.config.naming.suffix;
   c.contradictory = d.config.naming.contradictory;

@@ -9,7 +9,8 @@
           "sh",
           "scripts/test.sh"
         ]
-      ]
+      ],
+      "allow_filters": true
     },
     "linux": {
       "description": "Build in an isolated Ubuntu/LLVM 23 image and run CMake, CTest and executable tests under Linux.",

@@ -9,4 +9,4 @@ fi
 export LLVM_CONFIG
 scripts/build-direct.sh
 case "$(uname -s)" in Darwin) ext=dylib;; *) ext=so;; esac
-python3 tests/integration.py --cli "${BUILD_DIR:-build}/mislead" --plugin "${BUILD_DIR:-build}/libMISLEAD.$ext" --llvm-bin "$($LLVM_CONFIG --bindir)"
+python3 tests/integration.py --cli "${BUILD_DIR:-build}/mislead" --plugin "${BUILD_DIR:-build}/libMISLEAD.$ext" --llvm-bin "$($LLVM_CONFIG --bindir)" "$@"
