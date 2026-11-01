@@ -1,30 +1,52 @@
 cmake_minimum_required(VERSION 3.20)
-project(MISLEAD VERSION 0.1.0 LANGUAGES C CXX)
-find_package(LLVM REQUIRED CONFIG)
-if(LLVM_PACKAGE_VERSION VERSION_LESS 23 OR LLVM_PACKAGE_VERSION VERSION_GREATER_EQUAL 24)
-  message(FATAL_ERROR "MISLEAD currently supports LLVM 23.x; found ${LLVM_PACKAGE_VERSION}")
+project(MISLEAD VERSION 0.1.0 LANGUAGES NONE)
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+if(NOT LLVM_CONFIG)
+  if(DEFINED ENV{LLVM_SYS_231_PREFIX})
+    find_program(LLVM_CONFIG NAMES llvm-config llvm-config-23
+      HINTS "$ENV{LLVM_SYS_231_PREFIX}/bin" NO_DEFAULT_PATH)
+  endif()
+  if(NOT LLVM_CONFIG)
+    find_program(LLVM_CONFIG NAMES llvm-config-23 llvm-config REQUIRED)
+  endif()
 endif()
-message(STATUS "Using LLVM ${LLVM_PACKAGE_VERSION}")
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-include_directories(SYSTEM ${LLVM_INCLUDE_DIRS})
-add_definitions(${LLVM_DEFINITIONS})
-add_library(mislead_core STATIC src/Config.cpp src/SemanticRenamePass.cpp)
-target_include_directories(mislead_core PUBLIC include)
-# Link to the shared LLVM used by opt, avoiding a second copy of LLVM's registries.
-if(TARGET LLVM)
-  target_link_libraries(mislead_core PUBLIC LLVM)
+execute_process(COMMAND "${LLVM_CONFIG}" --version OUTPUT_VARIABLE LLVM_VERSION
+  OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+if(NOT LLVM_VERSION MATCHES "^23\\.")
+  message(FATAL_ERROR "LLVM 23 is required; ${LLVM_CONFIG} reports ${LLVM_VERSION}")
+endif()
+execute_process(COMMAND "${LLVM_CONFIG}" --prefix OUTPUT_VARIABLE LLVM_PREFIX
+  OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(CARGO_PROFILE release)
+  set(CARGO_PROFILE_ARG --release)
 else()
-  message(FATAL_ERROR "A shared LLVM library is required")
+  set(CARGO_PROFILE debug)
+  set(CARGO_PROFILE_ARG)
 endif()
-add_library(MISLEAD MODULE src/Plugin.cpp)
-target_link_libraries(MISLEAD PRIVATE mislead_core)
-add_executable(mislead cli/main.cpp)
-target_link_libraries(mislead PRIVATE mislead_core)
+set(CARGO_OUTPUT "${CMAKE_BINARY_DIR}/cargo-target")
+set(CARGO_ENV "LLVM_SYS_231_PREFIX=${LLVM_PREFIX}" "LLVM_CONFIG=${LLVM_CONFIG}"
+  "CARGO_TARGET_DIR=${CARGO_OUTPUT}")
+add_custom_target(mislead ALL
+  COMMAND "${CMAKE_COMMAND}" -E env ${CARGO_ENV} "${CARGO_EXECUTABLE}" build --locked --workspace ${CARGO_PROFILE_ARG}
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  USES_TERMINAL)
+
 include(CTest)
 if(BUILD_TESTING)
-  find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  add_test(NAME integration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py --cli $<TARGET_FILE:mislead> --plugin $<TARGET_FILE:MISLEAD> --llvm-bin ${LLVM_TOOLS_BINARY_DIR})
+  add_test(NAME integration COMMAND "${CMAKE_COMMAND}" -E env ${CARGO_ENV}
+    sh "${CMAKE_SOURCE_DIR}/scripts/test-rust.sh")
+  set_tests_properties(integration PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()
-install(TARGETS mislead MISLEAD RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+install(PROGRAMS "${CARGO_OUTPUT}/${CARGO_PROFILE}/mislead"
+  "${CARGO_OUTPUT}/${CARGO_PROFILE}/mislead-benchmark"
+  "${CARGO_OUTPUT}/${CARGO_PROFILE}/mislead-evaluate" DESTINATION bin)
+if(APPLE)
+  set(PLUGIN_SUFFIX dylib)
+else()
+  set(PLUGIN_SUFFIX so)
+endif()
+install(FILES "${CARGO_OUTPUT}/${CARGO_PROFILE}/libmislead_llvm_plugin.${PLUGIN_SUFFIX}"
+  DESTINATION lib)

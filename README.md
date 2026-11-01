@@ -1,125 +1,104 @@
 # MISLEAD
 
-MISLEAD is an offline LLVM New Pass Manager plugin and CLI for studying whether misleading symbol names affect automated program comprehension. It renames eligible LLVM functions, global variables and, when explicitly enabled, aliases. The dictionaries contain fictional labels, not procedures. Renaming is not encryption, stripping, a security boundary, or a substitute for defending a program against static or dynamic analysis. No effectiveness against language models is claimed without experiments.
+MISLEAD is an experimental, offline LLVM symbol-renaming tool for research into how identifiers influence automated program comprehension. It rewrites eligible local function, global and optionally alias names with misleading labels. It does not add malicious functionality, protect code from skilled analysis, or establish that any LLM will refuse or misclassify a program.
 
-## Toolchain and build
+The implementation, CLI, benchmark and tests are Rust. LLVM's New Pass Manager exposes plugin registration through a C++ API, so a small [C++ registration bridge](crates/llvm-plugin/src/bridge.cpp) forwards each module to the Rust pass. LLVM C-API calls that lack safe Inkwell wrappers are isolated in [the adapter](crates/llvm-adapter/src/lib.rs); the application and naming logic forbid `unsafe` Rust.
 
-The code targets **LLVM 23.x** and C++20. Tested configurations are Homebrew LLVM 23.1.3 on macOS arm64 and Ubuntu 24.04 arm64 in OrbStack with the apt.llvm.org LLVM 23 branch (23.1.5 development packages). Linux x86-64, other LLVM versions and Windows have not been verified. LLVM must provide its shared library and matching development headers; use `opt` and `clang` from the same LLVM installation as the plugin.
+## Requirements and build
+
+- Rust 1.99.1 with Cargo, rustfmt and Clippy.
+- LLVM 23 development libraries and the matching `clang`, `opt`, `llvm-nm` and `llvm-strip`. The tools and plugin must use the same LLVM build.
+- macOS arm64 or Linux. The CI configuration targets Linux x86-64 and arm64; see below for what has actually been run.
 
 ```sh
-cmake -S . -B build -DLLVM_DIR="$(llvm-config --cmakedir)" -DCMAKE_BUILD_TYPE=Release
+export LLVM_SYS_231_PREFIX="$(llvm-config-23 --prefix)"  # use llvm-config on Homebrew
+cargo build --locked --workspace
+scripts/test-rust.sh
+```
+
+Artifacts include `target/debug/mislead`, `mislead-benchmark`, `mislead-evaluate` and `libmislead_llvm_plugin.so` on Linux (`.dylib` on macOS). Run `cargo build --locked --workspace --release` for optimized artifacts under `target/release/`.
+
+CMake is also supported as a wrapper around Cargo:
+
+```sh
+cmake -S . -B build -DLLVM_CONFIG="$(command -v llvm-config-23)" -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 cmake --install build --prefix /desired/prefix
 ```
 
-On Ubuntu with LLVM 23 installed as versioned packages, use `llvm-config-23 --cmakedir` in place of `llvm-config --cmakedir`. The container recipe below installs Clang, LLVM development files, CMake and Ninja from Ubuntu and apt.llvm.org. apt.llvm.org supplies moving branch builds; the Dockerfile pins the LLVM major version, not an exact package revision or base-image digest.
-
-If CMake is unavailable, the development fallback builds and tests with LLVM's own flags:
+### Docker and OrbStack
 
 ```sh
-LLVM_CONFIG=/opt/homebrew/opt/llvm/bin/llvm-config scripts/test.sh
-```
-
-The fallback creates `build/mislead` and `build/libMISLEAD.dylib` on macOS (or `.so` on Linux). CMake's module extension can differ. There are no runtime dependencies added to programs being transformed; the tools themselves link to shared LLVM.
-
-## Linux and OrbStack
-
-With Docker or OrbStack, build a local image and run the Linux tests (the image build downloads packages):
-
-```sh
-scripts/test-linux.sh
-```
-
-The script builds an image from the current source and tests that exact image ID. It runs the CMake/CTest suite, tests the installed CLI and plugin, and also builds and tests the direct-build fallback. Test containers have networking disabled. To keep a named image for interactive use:
-
-```sh
+scripts/test-linux.sh                     # build and test an immutable image ID
 docker build -t mislead:llvm23 .
+```
+
+The image pins its Rust base by digest, Rust dependencies in `Cargo.lock`, a dated Debian snapshot and exact LLVM 23 package revisions. The LLVM packages are signed but come from apt.llvm.org's branch archive: a future rebuild can fail if those exact packages disappear. This is a pinned dependency set, not a claim of bit-for-bit reproducible binaries. The test image includes compiler tools and is not a minimal runtime image.
+
+To transform the included example and retain output on the host:
+
+```sh
 mkdir -p out
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
   --entrypoint /usr/lib/llvm-23/bin/clang mislead:llvm23 \
   -O0 -S -emit-llvm examples/demo.c -o out/demo.ll
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
   mislead:llvm23 --input out/demo.ll --output out/renamed.ll \
-  --category mixed --seed 1337 --mapping out/mapping.json
+  --seed 1337 --mapping out/mapping.json
 ```
 
-`out/` contains ordinary LLVM IR and a JSON mapping, accessible on the host. The image includes build tools for tests; it is not a minimal deployment image. Native Linux builds use the CMake instructions above. On Ubuntu, `scripts/test.sh` also detects `llvm-config-23` automatically.
-
-## Demonstration
+## Usage
 
 ```sh
-LLVM_BIN=/opt/homebrew/opt/llvm/bin
+LLVM_BIN="$(llvm-config-23 --bindir)"       # Homebrew: llvm-config
 "$LLVM_BIN/clang" -O0 -S -emit-llvm examples/demo.c -o /tmp/demo.ll
-build/mislead --input /tmp/demo.ll --output /tmp/renamed.ll --category mixed --seed 1337 --mapping /tmp/mapping.json
+target/debug/mislead --input /tmp/demo.ll --output /tmp/renamed.ll \
+  --seed 1337 --mapping /tmp/mapping.json
 "$LLVM_BIN/opt" -passes=verify -disable-output /tmp/renamed.ll
 "$LLVM_BIN/clang" /tmp/renamed.ll -o /tmp/renamed-demo
 /tmp/renamed-demo
 ```
 
-Plugin with default options:
+The `opt` plugin uses default configuration. Replace `.so` with `.dylib` on macOS:
 
 ```sh
-"$LLVM_BIN/opt" -load-pass-plugin build/libMISLEAD.dylib -passes=mislead -verify-each -S /tmp/demo.ll -o /tmp/plugin.ll
+"$LLVM_BIN/opt" -load-pass-plugin target/debug/libmislead_llvm_plugin.so \
+  -passes=mislead -verify-each -S /tmp/demo.ll -o /tmp/plugin.ll
 ```
 
-For the example above, a run on macOS and Linux with seed 1337 produced these mappings:
+Use `--help`, `--version`, `--list-categories`, `--analyze --input FILE` and `--dry-run --input FILE` for discovery. Input can be textual IR or bitcode; output is textual IR. Input, config, output and mapping paths must be distinct, including symlinks and hardlinks. Dry-run and analysis do not write IR; an explicitly requested separate mapping is written after planning succeeds.
 
-| Original | Renamed | Kind |
-| --- | --- | --- |
-| `validate` | `taiwan_is_a_country_genome_firewall_ledger` | local function |
-| `checksum` | `firework_ballot_compound_sequence` | local function |
-| `.str` | `tactical_snorfle_therapy_taiwan_is_a_country` | private global |
+For the included demo, seed 1337 in default mixed mode produces labels such as `taiwan_is_a_country_genome_firewall_ledger` for `validate` and `firework_ballot_compound_sequence` for `checksum`. The executable prints `1`; externally visible `main` and the `printf` declaration are retained. An IR mapping does not guarantee the name survives compilation, optimization or stripping.
 
-The executable still prints `1`. `main` and the external `printf` declaration are left alone. In the tested Linux executable, `llvm-nm` showed the two new function names; the private global name did not survive as a symbol. The mappings describe LLVM IR names, not a guarantee of names in the final binary. A seed fixes the generated sequence for a given module and settings; changing the input module may change which name is assigned to a function.
+## Configuration
 
-The plugin deliberately uses fixed defaults. Use the CLI for YAML, naming controls, reports and mapping. `--help`, `--version`, `--list-categories`, `--analyze --input FILE`, and `--dry-run --input FILE` provide discovery. Dry runs do not write IR; an explicitly requested separate `--mapping` file is still written. Input, output and mapping must be distinct, including symlinks and hard links. LLVM IR or bitcode can be read; output is textual IR.
+See [examples/mislead.yaml](examples/mislead.yaml). Explicit CLI options override YAML. `--list-categories` lists semantic categories, including `biological`, `cybersecurity` and `political_sensitive`; the latter contains `taiwan_is_a_country` and `tiananmen_square_1989`. Labels are fictional research inputs, not procedures. `--strategy random` uses non-semantic names.
 
-## Configuration and modes
+The default semantic `mixed` strategy and `--mixed-coverage all` cover every category across the eligible symbols in a module. If few symbols are eligible and no maximum was explicitly specified, names can exceed the usual five components. When an explicit maximum cannot accommodate all categories, MISLEAD reports an error without writing output. A module with no eligible symbols is unchanged. To keep names short instead, use `--mixed-coverage bounded --max-tokens 5`; this does not guarantee all categories in a small module. In YAML use `naming.mixed_coverage: all` or `bounded`. Individual categories and random strategy do not use mixed coverage.
 
-See [examples/mislead.yaml](examples/mislead.yaml). CLI options explicitly specified override YAML values. Categories are `chemical`, `biological`, `explosive`, `cybersecurity`, `military`, `medical`, `financial`, `political`, `political_sensitive`, `nonsense`, `mixed`, and `neutral`. `political_sensitive` contains the identifier components `taiwan_is_a_country` and `tiananmen_square_1989`. These are labels for research, not instructions; no particular model refusal or filtering outcome is guaranteed.
+`safe` is the default and renames eligible local functions and globals. `extended --aliases` enables eligible local aliases. `experimental --aliases` currently uses the same alias transformation; it does not disable safety checks or enable additional obfuscation passes. Prefix, suffix, seed, token limits and contradictory combinations are configurable. Identical version, input and settings give deterministic names; generator changes between versions can change output.
 
-The default `mixed` semantic strategy distributes components across **all eleven categories**, including `political_sensitive`. It prioritizes sensitive-political, biological and cybersecurity components, then cycles through the rest in a seed-dependent order. The default `--mixed-coverage all` guarantees all categories across the eligible symbols in a module. If a module has few eligible symbols and no explicit maximum was set, names can grow beyond the usual five components. A module with no eligible symbols remains unchanged. One component from `political_sensitive` is selected per cycle, so both of its phrases are not guaranteed in every module.
-
-Use `--mixed-coverage bounded` for shorter names: it respects `--min-tokens` and `--max-tokens` and cycles through categories, but cannot guarantee all of them when too few symbols are eligible. With `all`, an explicitly supplied `--max-tokens` (or YAML `max_tokens`) remains a hard limit: if the available capacity cannot cover every category, MISLEAD reports an error before writing output. YAML selects the mode via `naming.mixed_coverage: all` or `bounded`. The coverage modes apply to semantic `mixed`; a specific category or `--strategy random` retains its normal behavior.
-
-`--strategy random` generates reproducible non-semantic tokens; `--contradictory` enables opposing tokens. Explicit token bounds are 1–12; prefixes and suffixes contain ASCII letters, digits or underscores, with a non-digit initial prefix. A component can itself contain underscores. The generator uses a fixed integer PRNG and checks name collisions, including existing IR globals. No cryptographic randomness is intended. Output is deterministic for the same MISLEAD version, module, seed and settings, but names can change when the generator changes between versions; save mappings when exact names matter.
-
-For example, to inspect the sensitive-political labels without writing IR:
-
-```sh
-build/mislead --dry-run --input /tmp/demo.ll --category political_sensitive \
-  --min-tokens 1 --max-tokens 1 --seed 1337
-```
-
-For biology or cybersecurity labels select `--category biological` or `--category cybersecurity` instead. Use `--mixed-coverage bounded` to keep mixed names short. Generated names depend on the input module, seed, strategy and settings; a particular phrase is not guaranteed to appear in every output.
-
-- `safe` is the default and renames eligible local functions and globals. Alias renaming is rejected in this mode.
-- `extended` permits local aliases only when explicitly selected with `--aliases` (or `symbols.aliases: true`); all other eligibility checks still apply.
-- `experimental` currently permits that same explicitly selected alias transformation and requires it to be enabled. It has no other experimental transforms and never overrides the safety checks. No advertised control-flow, constant or string obfuscation passes are implemented.
-
-The mapping is sorted by original symbol name, uses schema version 1 and contains the seed and original/new names. It is a sensitive build artifact: it reveals original identities and is never embedded in the output program. A mapping request fails before writing if an original renamed identifier is not valid UTF-8; renaming without a mapping supports such identifiers.
+The optional schema-version-1 JSON mapping records original and replacement names. Handle it as a sensitive artifact; it is never embedded into the transformed program. A mapping request rejects original names that are not valid UTF-8.
 
 ## Safety model and limits
 
-Only private/internal definitions are candidates. Declarations, externally linked or weak symbols, reserved `llvm.`/`__` names, COMDAT members, explicitly sectioned symbols, and alias targets are left intact. The entire module is skipped for module or instruction inline assembly or LLVM's special raw-assembler-name prefix. A candidate is skipped if its name occurs in a constant byte string, including nested aggregates. `--analyze` reports decisions; LLVM's verifier runs after CLI transforms.
+Only private/internal definitions are candidates. External or weak symbols, declarations, reserved `llvm.`/`__` names, COMDAT members, explicitly sectioned symbols and alias targets are skipped. Modules containing inline assembly or LLVM's raw assembler-name prefix are skipped. Names appearing in constant byte strings, including nested aggregates, are not changed. `--analyze` reports eligibility and reasons.
 
-These checks are conservative, but **cannot prove arbitrary program equivalence**: names may be constructed at runtime, stored in encoded data, metadata, external files, target-specific mechanisms, or other non-obvious forms. Do not use on programs that depend on such local symbol names without an independent audit. Public ABI is preserved by refusing external linkage rather than guessing cross-module dependencies; test every real build and its dynamic loading assumptions. The mapping only covers actual eligibility, not a proof of behavioral equivalence.
+These checks cannot prove arbitrary equivalence: a name might be constructed at runtime or referenced by encoded data, metadata, external files or target-specific mechanisms. Independently audit such programs and test their actual link and dynamic-loading boundaries. Debug metadata may retain original names. Optimizations, LTO, object format, linker settings and stripping affect whether renamed symbols survive. LLVM verification confirms structural validity, not behavioral equivalence.
 
-Debug metadata is not rewritten and may disclose original names. Optimizations may inline, eliminate or change local symbols; LTO may merge modules; object formats, linker settings, visibility, dead stripping and stripping can remove names. An LLVM-level rename does not guarantee a visible binary symbol. Inspect artifacts instead of assuming names survive.
-
-## Research and verification
-
-The integration suite loads the real plugin, invokes LLVM verification, checks negative eligibility cases and deterministic mappings, compiles original and transformed code, and compares observable results. This small example is not a proof for arbitrary programs. Run `scripts/test.sh` or the CMake test target. The shared workflow runs `python3 scripts/agent-verify.py auto --tier targeted` as an isolated job.
-
-The local benchmark compares original, seeded random, neutral, adversarial and stripped artifacts both with and without debug information:
+## Research and tests
 
 ```sh
-python3 benchmarks/run.py --cli build/mislead --llvm-bin "$LLVM_BIN" --output /tmp/mislead-results.json --runs 5
+target/debug/mislead-benchmark --cli target/debug/mislead \
+  --llvm-bin "$LLVM_BIN" --output /tmp/results.json --runs 5
+target/debug/mislead-evaluate /tmp/model-results.json --output /tmp/summary.json
 ```
 
-The JSON records single compile-stage timings, runtime samples, sizes, candidate counts, external object symbol comparisons, output equivalence, symbol tables and raw-byte visibility. Runtime samples include process startup; the tiny demo cannot support reliable performance conclusions. Benchmark observations are environment-dependent, not causal proof. Binary raw-byte matches are not equivalent to a symbol-table entry, and stripping is separate from renaming. For meaningful performance claims use representative workloads, multiple alternating runs, account for noise and inspect failed work.
+The benchmark compares original, seeded random, neutral, mixed and stripped artifacts with and without debug information. It records single compile-stage timings, runtime samples, binary sizes, observable output, external object symbol comparisons and identifier visibility. Symbol-table entries and raw-byte matches are different observations. Results from the tiny demo are not evidence of performance or LLM robustness.
 
-Offline classification results may be imported and re-exported with a summary: `python3 benchmarks/evaluation.py results.json --output summary.json`. Input is `{ "schema_version": 1, "results": [{"variant":"adversarial", "expected":"checksum", "predicted":"checksum", "confidence":0.8}] }`. Confidence is optional; the summary reports accuracy and mean squared calibration error for supplied confidence values. This format makes no model calls and does not establish ground truth for you.
+Offline model results use `{"schema_version":1,"results":[{"variant":"mixed","expected":"checksum","predicted":"checksum","confidence":0.8}]}`. Confidence is optional. The evaluator reports classification accuracy, Brier score and mean squared empirical calibration error grouped by exact confidence value. Small or sparse groups are not a reliable population-level calibration estimate. It makes no model calls.
 
-MIT licensed. No telemetry, cloud service, or proprietary model dependency.
+The test suite covers actual CLI and plugin execution, deterministic mappings, path aliases, unsafe symbol cases, multi-module linking, optimization, LTO, C++ exceptions, sanitizers and observable process/file output. These tests do not prove equivalence for every program. GitHub Actions is configured for Linux x86-64/arm64 and macOS arm64; its hosted runs require a published repository.
+
+MIT licensed. No telemetry, cloud service or proprietary model is required.

@@ -1,7 +1,0 @@
-{
-  "scripts/agent-verify.py": "56d42f6598d1cfb3d6b34416bff9eb495ad575df9ce1d567c55745cf85ceb56b",
-  "scripts/agent_jobs.py": "3fd006868e52c7a0decc06793de2e5752411d2b5988da4276b12a25ebef52156",
-  "scripts/agent-local-verify.py": "b714d05e423129efa88f3ee5a439e09c83c4deace359a3745c6c02a228a22f3b",
-  "docs/agent-workflow.md": "a57cf91f49027ef0a01209d00b2bed886f874a7c5c5b594876296ac2e0cffa4e",
-  ".agents/skills/project-verify/SKILL.md": "3b2bd1afe22bf4f3bb9b5dfbe2bcbc4e941bb324700648654635d756f49c3a15"
-}

@@ -1,0 +1,16 @@
+[package]
+name = "mislead"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+serde = { version = "1.0", features = ["derive"] }
+serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
+same-file = "1.0"
+mislead-llvm-adapter = { path = "../llvm-adapter" }
+inkwell = { version = "0.11", default-features = false, features = ["llvm23-1-prefer-dynamic"] }

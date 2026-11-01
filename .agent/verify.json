@@ -2,44 +2,27 @@
   "schema_version": 2,
   "needs_review": false,
   "profiles": {
-    "integration": {
-      "description": "Build against LLVM 23 and exercise the CLI, plugin, IR verifier and executable equivalence.",
-      "commands": [
-        [
-          "sh",
-          "scripts/test.sh"
-        ]
-      ],
-      "allow_filters": true
+    "rust": {
+      "description": "Build and test the Rust workspace and LLVM plugin, then run Clippy.",
+      "commands": [["sh", "scripts/test-rust.sh"]]
     },
     "linux": {
-      "description": "Build in an isolated Ubuntu/LLVM 23 image and run CMake, CTest and executable tests under Linux.",
-      "commands": [
-        [
-          "sh",
-          "scripts/test-linux.sh"
-        ]
-      ],
-      "resources": [
-        "integration"
-      ],
-      "timeout": 1200
+      "description": "Build and test the pinned Linux image, Cargo workspace, CMake wrapper and plugin.",
+      "commands": [["sh", "scripts/test-linux.sh"]],
+      "resources": ["integration"],
+      "timeout": 1800
+    },
+    "linux-x86": {
+      "description": "Test the pinned Linux image under x86-64 emulation when the host differs.",
+      "commands": [["sh", "scripts/test-linux.sh"]],
+      "env": {"MISLEAD_DOCKER_PLATFORM": "linux/amd64"},
+      "resources": ["integration"],
+      "timeout": 2400
     }
   },
   "selection": {
-    "full": [
-      "integration",
-      "linux"
-    ],
-    "fallback": {
-      "fast": [
-        "integration"
-      ],
-      "targeted": [
-        "integration",
-        "linux"
-      ]
-    },
+    "full": ["rust", "linux"],
+    "fallback": {"fast": ["rust"], "targeted": ["rust", "linux"]},
     "rules": []
   }
 }

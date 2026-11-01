@@ -1,0 +1,14 @@
+#!/bin/sh
+# Optional shared scheduler; project builds and tests do not need the toolkit.
+set -eu
+if [ -z "${AGENT_TOOLKIT:-}" ]; then
+  echo 'Set AGENT_TOOLKIT to your local agent-toolkit checkout to use isolated jobs.' >&2
+  exit 2
+fi
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+tool="$AGENT_TOOLKIT/scripts/agent_jobs.py"
+if [ ! -f "$tool" ]; then echo "Scheduler not found: $tool" >&2; exit 2; fi
+case "${1:-}" in
+  auto|select|submit|run|match) exec python3 "$tool" "$@" --root "$root" ;;
+  *) exec python3 "$tool" "$@" ;;
+esac
