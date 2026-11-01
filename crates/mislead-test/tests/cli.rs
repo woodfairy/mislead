@@ -24,6 +24,8 @@ fn sends_independent_cases_and_saves_responses() {
                     Err(error) => panic!("mock server accept: {error}"),
                 }
             };
+            // Some platforms inherit the listener's nonblocking mode on accept.
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
