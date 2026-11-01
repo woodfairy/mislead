@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use inkwell::{context::Context, memory_buffer::MemoryBuffer};
 use mislead::config::{Config, CATEGORIES};
+use mislead::files::{ensure_distinct, is_stderr, is_stdout, Location};
 use mislead::transform::{mapping, transform};
 
 /// Rename eligible LLVM IR symbols with seeded, misleading identifiers.
@@ -74,6 +75,40 @@ fn write_output(path: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::write(path, bytes)
     }
 }
+fn destination(path: &Path) -> Location<'_> {
+    if path == Path::new("-") {
+        Location::Stdout
+    } else {
+        Location::File(path)
+    }
+}
+
+// Even an error diagnostic must not alter an input or corrupt an active output.
+fn diagnostics_safe(args: &Args) -> bool {
+    let mut protected = Vec::new();
+    if let Some(input) = args.input.as_deref() {
+        protected.push(if input == Path::new("-") {
+            Location::Stdin
+        } else {
+            Location::File(input)
+        });
+    }
+    if let Some(path) = args.config.as_deref() {
+        protected.push(Location::File(path));
+    }
+    if let Some(path) = args.mapping.as_deref() {
+        protected.push(destination(path));
+    }
+    if !(args.dry_run || args.analyze) {
+        if let Some(path) = args.output.as_deref() {
+            protected.push(destination(path));
+        }
+    }
+    protected
+        .into_iter()
+        .all(|location| matches!(is_stderr(location), Ok(false)))
+}
+
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if args.list_categories {
         for category in CATEGORIES {
@@ -85,19 +120,41 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if !(args.dry_run || args.analyze) && args.output.is_none() {
         return Err("--output is required unless using --dry-run or --analyze".into());
     }
-    let mut paths = vec![input];
-    for path in [&args.config, &args.output, &args.mapping]
-        .into_iter()
-        .flatten()
-    {
-        paths.push(path);
+    let mut inputs = vec![if input == Path::new("-") {
+        Location::Stdin
+    } else {
+        Location::File(input)
+    }];
+    if let Some(path) = &args.config {
+        inputs.push(Location::File(path));
     }
-    mislead::files::ensure_distinct(&paths)?;
-    if args.output.as_deref() == Some(Path::new("-"))
-        && args.mapping.as_deref() == Some(Path::new("-"))
-    {
-        return Err("output and mapping cannot both use standard output".into());
+    let mut outputs = Vec::new();
+    if !(args.dry_run || args.analyze) {
+        outputs.push(destination(args.output.as_deref().ok_or("missing output")?));
     }
+    if let Some(path) = &args.mapping {
+        outputs.push(destination(path));
+    }
+    let report_destination = if args.dry_run || args.analyze {
+        let mapping_uses_stdout = args
+            .mapping
+            .as_deref()
+            .map(destination)
+            .map(is_stdout)
+            .transpose()?
+            .unwrap_or(false);
+        Some(if mapping_uses_stdout {
+            Location::Stderr
+        } else {
+            Location::Stdout
+        })
+    } else {
+        None
+    };
+    if let Some(report) = report_destination {
+        outputs.push(report);
+    }
+    ensure_distinct(&inputs, &outputs)?;
     let mut c = if let Some(path) = &args.config {
         Config::from_yaml(&fs::read_to_string(path)?)?
     } else {
@@ -150,14 +207,20 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if args.dry_run || args.analyze {
         let mut stdout = io::stdout().lock();
         let mut stderr = io::stderr().lock();
-        let report: &mut dyn Write = if args.mapping.as_deref() == Some(Path::new("-")) {
+        let report: &mut dyn Write = if matches!(report_destination, Some(Location::Stderr)) {
             &mut stderr
         } else {
             &mut stdout
         };
         for e in &result.entries {
             let original = String::from_utf8_lossy(&e.original);
-            if let Some(reason) = e.reason {
+            if e.kind == mislead::transform::Kind::Decoy {
+                writeln!(
+                    report,
+                    "decoy: planned -> {}",
+                    e.renamed.as_deref().unwrap_or("")
+                )?;
+            } else if let Some(reason) = e.reason {
                 writeln!(report, "{} {original}: skipped ({reason})", e.kind.as_str())?;
             } else if args.dry_run {
                 writeln!(
@@ -195,8 +258,12 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 fn main() {
-    if let Err(error) = run(Args::parse()) {
-        eprintln!("mislead: {error}");
+    let args = Args::parse();
+    let diagnostics_safe = diagnostics_safe(&args);
+    if let Err(error) = run(args) {
+        if diagnostics_safe {
+            eprintln!("mislead: {error}");
+        }
         std::process::exit(1);
     }
 }

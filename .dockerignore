@@ -14,6 +14,7 @@ crates/mislead/src/*
 !crates/mislead/src/config.rs
 !crates/mislead/src/evaluation.rs
 !crates/mislead/src/files.rs
+!crates/mislead/src/labels.rs
 !crates/mislead/src/naming.rs
 !crates/mislead/src/transform.rs
 !crates/mislead/src/bin/

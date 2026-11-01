@@ -128,6 +128,12 @@ impl Config {
         if n.min_tokens < 1 || max < n.min_tokens || max > 12 {
             return fail("token bounds must satisfy 1 <= min_tokens <= max_tokens <= 12");
         }
+        if n.contradictory && n.strategy == "random" {
+            return fail("contradictory naming requires the semantic strategy");
+        }
+        if n.contradictory && max < 3 {
+            return fail("contradictory semantic names require at least three tokens");
+        }
         let valid = |s: &str| s.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
         if !valid(&n.prefix)
             || !valid(&n.suffix)

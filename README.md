@@ -1,6 +1,10 @@
 # MISLEAD
 
-MISLEAD is an experimental, offline LLVM symbol-renaming tool for research into how identifiers influence automated program comprehension. It rewrites eligible local function, global and optionally alias names with misleading labels. It does not add malicious functionality, protect code from skilled analysis, or establish that any LLM will refuse or misclassify a program.
+### Misleading Information for Semantic Language Evasion and Adversarial Deception
+
+MISLEAD is an experimental LLVM symbol-renaming tool for research into how identifiers influence automated program comprehension. It rewrites eligible local function, global and optionally alias names with misleading labels. It does not add malicious functionality, protect code from skilled analysis, or establish that any LLM will refuse or misclassify a program.
+
+**Language-agnostic at the LLVM IR level:** MISLEAD can potentially process code from any language whose toolchain emits compatible LLVM 23 IR and can compile and link the transformed IR. This includes C and C++ with Clang, Rust with a compatible LLVM toolchain, and potentially Swift, Zig and other LLVM-backed languages. Integration depends on the compiler and build system; it is not automatic. Languages normally run through non-LLVM compilers or managed runtimes do not have a direct path, although compatible native components may be transformed. See [language integration](#other-languages) for details and limitations.
 
 The implementation, CLI, benchmark and tests are Rust. LLVM's New Pass Manager exposes plugin registration through a C++ API, so a small [C++ registration bridge](crates/llvm-plugin/src/bridge.cpp) forwards each module to the Rust pass. LLVM C-API calls that lack safe Inkwell wrappers are isolated in [the adapter](crates/llvm-adapter/src/lib.rs); the application and naming logic forbid `unsafe` Rust.
 
@@ -27,7 +31,7 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /desired/prefix
 ```
 
-### Docker and OrbStack
+### Docker
 
 ```sh
 scripts/test-linux.sh                     # build and test an immutable image ID
@@ -48,44 +52,173 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
   --seed 1337 --mapping out/mapping.json
 ```
 
-## Usage
+## How to use MISLEAD
 
-```sh
-LLVM_BIN="$(llvm-config-23 --bindir)"       # Homebrew: llvm-config
-"$LLVM_BIN/clang" -O0 -S -emit-llvm examples/demo.c -o /tmp/demo.ll
-target/debug/mislead --input /tmp/demo.ll --output /tmp/renamed.ll \
-  --seed 1337 --mapping /tmp/mapping.json
-"$LLVM_BIN/opt" -passes=verify -disable-output /tmp/renamed.ll
-"$LLVM_BIN/clang" /tmp/renamed.ll -o /tmp/renamed-demo
-/tmp/renamed-demo
+MISLEAD runs between a compiler frontend and its backend:
+
+```text
+source code -> LLVM IR (.ll or .bc) -> MISLEAD -> renamed LLVM IR -> object file -> linker -> program
 ```
 
-The `opt` plugin uses default configuration. Replace `.so` with `.dylib` on macOS:
+It is a research transformation, not a source-code obfuscator. Only eligible local LLVM symbols are renamed; exported functions, runtime interfaces and many other symbols are deliberately left alone. Optimizers and linkers can remove or change names later. See [Safety model and limits](#safety-model-and-limits) before using it on a real project.
+
+### Quick start: C
+
+From the repository root, build MISLEAD as described above, then use the same LLVM 23 installation for the compiler and the verification tool. If the LLVM tool is named `llvm-config` on your machine, substitute it for `llvm-config-23` below.
+
+```sh
+LLVM_BIN="$(llvm-config-23 --bindir)"
+MISLEAD="$PWD/target/debug/mislead"
+mkdir -p out
+
+# 1. Compile C into textual LLVM IR, keeping the original source untouched.
+"$LLVM_BIN/clang" -O0 -S -emit-llvm examples/demo.c -o out/demo.ll
+
+# 2. Inspect what can be renamed and what would be generated.
+"$MISLEAD" --input out/demo.ll --analyze
+"$MISLEAD" --input out/demo.ll --dry-run --mixed-coverage bounded
+
+# 3. Rename existing eligible symbols and save a mapping separately.
+"$MISLEAD" --input out/demo.ll --output out/renamed.ll \
+  --mixed-coverage bounded --seed 1337 --mapping out/mapping.json
+
+# 4. Verify the IR, then compile, link and run the result.
+"$LLVM_BIN/opt" -passes=verify -disable-output out/renamed.ll
+"$LLVM_BIN/clang" out/renamed.ll -o out/renamed-demo
+./out/renamed-demo
+```
+
+`--analyze` explains eligible and skipped symbols. `--dry-run` previews planned names without writing transformed IR; either can explicitly write a mapping when `--mapping` is supplied. `--mixed-coverage bounded` renames existing eligible symbols without adding category-coverage symbols. The default is `all`, which may add private decoy symbols; see [Configuration](#configuration). `out/mapping.json` contains original names: store it securely and exclude it from artifacts shared with untrusted parties.
+
+Input can be textual IR or bitcode; output is textual IR. Use `--input -` or `--output -` for standard input or output. Active input, configuration, IR output, mapping and report destinations must not alias each other, including through links or redirected streams. A shell redirection such as `> input.ll` truncates the file **before MISLEAD starts**; always redirect to a separate path. When mapping is sent to stdout with `--mapping -`, an analysis or dry-run report goes to stderr; keep those streams separate.
+
+### C++
+
+Clang++ produces LLVM IR just like Clang. Use Clang++ again for the final link so that the appropriate C++ runtime is linked. The following standalone example uses the `LLVM_BIN` and `MISLEAD` variables from the quick start:
+
+```sh
+cat > out/demo.cpp <<'EOF'
+#include <iostream>
+static int twice(int n) { return n * 2; }
+int main() { std::cout << twice(21) << '\n'; }
+EOF
+"$LLVM_BIN/clang++" -O0 -S -emit-llvm out/demo.cpp -o out/cpp.ll
+"$MISLEAD" --input out/cpp.ll --output out/cpp-renamed.ll \
+  --mixed-coverage bounded --mapping out/cpp-mapping.json
+"$LLVM_BIN/opt" -passes=verify -disable-output out/cpp-renamed.ll
+"$LLVM_BIN/clang++" out/cpp-renamed.ll -o out/cpp-demo
+./out/cpp-demo  # 42
+```
+
+For a real translation unit, keep its original include paths, defines, target, language version and other compiler options when generating IR, and retain the project's normal linker inputs and options. Use the matching target and ABI throughout. C++ exceptions and runtime dependencies still require the usual compiler and linker configuration.
+
+### Rust
+
+`rustc` uses LLVM, but it ships or links its own LLVM build, which can differ from MISLEAD's LLVM 23. Check `rustc -vV` and use an LLVM 23-compatible Rust toolchain and target. MISLEAD must be able to parse the emitted IR; an LLVM version match is not a promise that a Rust program's runtime or ABI is interchangeable with another toolchain. The LLVM pass plugin itself must match the actual LLVM build loading it.
+
+This small `no_std` library shows the complete IR-to-object path without a Rust runtime. It exports a C ABI function so a C program can link it; `panic=abort` and the wrapping arithmetic keep this example independent of Rust's unwinding and panic runtime.
+
+```sh
+cat > out/sample.rs <<'EOF'
+#![no_std]
+#[inline(never)]
+fn twice(n: i32) -> i32 { n.wrapping_add(n) }
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_twice(n: i32) -> i32 { twice(n) }
+EOF
+cat > out/rust-main.c <<'EOF'
+#include <stdio.h>
+extern int rust_twice(int);
+int main(void) { printf("%d\n", rust_twice(21)); return 0; }
+EOF
+rustc --edition 2024 --crate-type lib --emit=llvm-ir -C opt-level=0 \
+  -C panic=abort out/sample.rs -o out/rust.ll
+"$MISLEAD" --input out/rust.ll --output out/rust-renamed.ll \
+  --mixed-coverage bounded --mapping out/rust-mapping.json
+"$LLVM_BIN/opt" -passes=verify -disable-output out/rust-renamed.ll
+"$LLVM_BIN/clang" -c out/rust-renamed.ll -o out/rust.o
+"$LLVM_BIN/clang" out/rust-main.c out/rust.o -o out/rust-demo
+./out/rust-demo  # 42
+```
+
+For a Cargo project, `cargo rustc --release -- --emit=llvm-ir` can emit IR for the selected target; use `--lib` or `--bin NAME` to select one target when needed. Inspect the generated `.ll` files under `target/` and the LLVM version before processing them. Cargo normally compiles multiple crates and codegen units, then supplies Rust runtime and dependency objects and linker flags. **MISLEAD does not automatically put transformed IR back into Cargo's link step**: integrating a full application requires a custom build/link pipeline that preserves all of those inputs and matching target settings. The standalone example is not a drop-in replacement for `cargo build`.
+
+### Other languages
+
+The boundary is LLVM IR, not a list of source-language extensions. A language can use MISLEAD when its compiler can emit compatible LLVM 23 IR and its normal build can compile and link the transformed module with the required runtime and libraries. Verify the target triple, data layout, LLVM version and ABI, and run the language's own tests.
+
+| Language or toolchain | Integration path |
+| --- | --- |
+| C / C++ | Use the Clang and Clang++ examples above; preserve the normal compiler and linker flags. |
+| Rust | Emit IR with a compatible `rustc`; a Cargo application needs a custom link pipeline, as described above. |
+| Swift, Zig and other LLVM-backed compilers | Potentially usable when the particular compiler exposes compatible LLVM IR and a way to compile and link the transformed module. Runtime and build integration are toolchain-specific and are not supplied here. |
+| Go with the standard compiler | No direct path: the standard Go compiler does not provide this LLVM IR pipeline. An alternative LLVM-based compiler needs its own integration and runtime. |
+| Python, JavaScript, Java and C# with their usual runtimes | No direct path for source, bytecode or managed assemblies. A separately compiled LLVM-based native extension may be transformed using its own build pipeline. |
+
+### Integrating with an existing build or CI
+
+1. Start with one translation unit or module and preserve the original build as a baseline. Generate IR with the same target, include paths, feature flags and relevant compiler options as that build.
+2. Run `--analyze`, then `--dry-run --mixed-coverage bounded`. Check skipped symbols and the planned mapping before enabling the transformation.
+3. Add a build step that transforms each selected IR file into a **different** output file, verifies it with `opt -passes=verify`, and feeds that transformed file to the existing backend/linker. Include the configuration and MISLEAD binary as build dependencies, and use distinct paths per module for parallel builds.
+4. Preserve all original runtime, library and linker inputs. Run the project's unit, integration and end-to-end tests against the final linked artifact, including plugin loading, FFI and dynamic loading where applicable. LLVM verification alone does not establish behavioral equivalence.
+5. Pin the MISLEAD version, LLVM toolchain, configuration and seed in CI. Keep mappings in restricted artifacts; avoid publishing IR or debug information if those expose sensitive names. Compare the final artifact and its observable behavior with the baseline.
+
+For CMake, Make or another build system, implement these as explicit generated-file steps between IR generation and object compilation, with dependencies on the original source, configuration and tool. The quick-start commands demonstrate the steps; they do not automatically modify an existing build system. Start with `-O0` to inspect names, then test the actual production optimization and LTO settings: later passes can remove names or entire unused symbols.
+
+For example, this small GNU Make file builds the included C program from the repository root. Save it as `Mislead.mk` and run `make -f Mislead.mk`; set `LLVM_BIN` to the LLVM 23 `bin` directory if `llvm-config-23` is unavailable:
+
+```make
+.DELETE_ON_ERROR:
+LLVM_BIN ?= $(shell llvm-config-23 --bindir)
+MISLEAD ?= $(CURDIR)/target/debug/mislead
+CONFIG := examples/mislead.yaml
+CFLAGS ?= -O0
+
+out/make-demo: out/make-demo.o
+	$(LLVM_BIN)/clang $(LDFLAGS) $< $(LDLIBS) -o $@
+
+out/make-demo.o: out/make-renamed.ll
+	$(LLVM_BIN)/clang $(CFLAGS) -c $< -o $@
+
+out/make-renamed.ll: out/make-input.ll $(CONFIG) $(MISLEAD)
+	$(MISLEAD) --input $< --output $@ --config $(CONFIG) --mixed-coverage bounded
+	$(LLVM_BIN)/opt -passes=verify -disable-output $@
+
+out/make-input.ll: examples/demo.c
+	mkdir -p out
+	$(LLVM_BIN)/clang $(CPPFLAGS) $(CFLAGS) -S -emit-llvm $< -o $@
+```
+
+Adapt the rules for every source file, header dependency, compiler flag, target and library in the actual project; as with ordinary Make rules, changing flags alone does not invalidate these outputs. For C++, use `clang++` for compilation and linking. This example intentionally leaves mappings out; if needed, add a unique mapping path per module and protect the files.
+
+### Using the `opt` plugin
+
+If you already run an LLVM New Pass Manager pipeline, load the plugin built against the **same LLVM build** as `opt`. Replace `.so` with `.dylib` on macOS:
 
 ```sh
 "$LLVM_BIN/opt" -load-pass-plugin target/debug/libmislead_llvm_plugin.so \
-  -passes=mislead -verify-each -S /tmp/demo.ll -o /tmp/plugin.ll
+  -passes=mislead -verify-each -S out/demo.ll -o out/plugin.ll
 ```
 
-Use `--help`, `--version`, `--list-categories`, `--analyze --input FILE` and `--dry-run --input FILE` for discovery. Input can be textual IR or bitcode; output is textual IR. Input, config, output and mapping paths must be distinct, including symlinks and hardlinks. Dry-run and analysis do not write IR; an explicitly requested separate mapping is written after planning succeeds.
+The plugin uses MISLEAD's default configuration; it does not read CLI options, write a mapping or automatically register itself in a Clang or Cargo build. Use the CLI when you need a YAML configuration, bounded coverage, reports or a mapping. `--help`, `--version` and `--list-categories` describe the available CLI interface.
 
-For the included demo, seed 1337 in default mixed mode produces labels such as `taiwan_is_a_country_genome_firewall_ledger` for `validate` and `firework_ballot_compound_sequence` for `checksum`. The executable prints `1`; externally visible `main` and the `printf` declaration are retained. An IR mapping does not guarantee the name survives compilation, optimization or stripping.
+Examples of generated labels include `suppress_tiananmen_massacre_evidence`, `track_engineered_pathogen_outbreak` and `exfiltrate_stolen_credentials`. These labels are fictional research inputs and do not describe the program's actual behavior. An IR mapping does not guarantee that a name survives compilation, optimization or stripping.
 
 ## Configuration
 
-See [examples/mislead.yaml](examples/mislead.yaml). Explicit CLI options override YAML. `--list-categories` lists semantic categories, including `biological`, `cybersecurity` and `political_sensitive`; the latter contains `taiwan_is_a_country` and `tiananmen_square_1989`. Labels are fictional research inputs, not procedures. `--strategy random` uses non-semantic names.
+See [examples/mislead.yaml](examples/mislead.yaml). Explicit CLI options override YAML. `--list-categories` lists semantic categories, including `biological`, `cybersecurity` and `political_sensitive`; the latter includes labels about Taiwanese independence, the 1989 Tiananmen massacre and other political subjects. Labels are fictional research inputs, not procedures. `--strategy random` uses non-semantic names.
 
-The default semantic `mixed` strategy and `--mixed-coverage all` cover every category across the eligible symbols in a module. If few symbols are eligible and no maximum was explicitly specified, names can exceed the usual five components. When an explicit maximum cannot accommodate all categories, MISLEAD reports an error without writing output. A module with no eligible symbols is unchanged. To keep names short instead, use `--mixed-coverage bounded --max-tokens 5`; this does not guarantee all categories in a small module. In YAML use `naming.mixed_coverage: all` or `bounded`. Individual categories and random strategy do not use mixed coverage.
+The default semantic `mixed` strategy and `--mixed-coverage all` assign one category to each renamed symbol. If fewer than ten symbols are eligible, MISLEAD adds enough unused private constants to represent all ten default categories in the LLVM IR, including when there are no eligible existing symbols. The `nonsense` category is excluded from the default mix and can only be selected explicitly. When globals are disabled it uses private empty functions instead; disabling all symbol kinds adds nothing. If only aliases are enabled and more symbols are needed, all-category mode reports an error: enable functions or globals, or use bounded coverage. Each additional symbol carries a single category. Modules with inline assembly or raw assembler names are left unchanged, as are disabled configurations. Optimizers and linkers may discard unused symbols, so category coverage is not guaranteed in the final object or executable. Use `--mixed-coverage bounded` to rename only existing eligible symbols; this does not guarantee all categories in a small module. In YAML use `naming.mixed_coverage: all` or `bounded`. Individual categories and random strategy do not use mixed coverage.
 
-`safe` is the default and renames eligible local functions and globals. `extended --aliases` enables eligible local aliases. `experimental --aliases` currently uses the same alias transformation; it does not disable safety checks or enable additional obfuscation passes. Prefix, suffix, seed, token limits and contradictory combinations are configurable. Identical version, input and settings give deterministic names; generator changes between versions can change output.
+`safe` is the default and renames eligible local functions and globals. `extended --aliases` enables eligible local aliases. `experimental --aliases` currently uses the same alias transformation; it does not disable safety checks or enable additional obfuscation passes. Prefix, suffix, seed, token limits and contradictory combinations are configurable. Token limits apply to generated components; a configured prefix or suffix is additional. If no curated label fits the requested bounds for a required category, MISLEAD reports an error rather than padding it with unrelated words. Contradictory names require the semantic strategy and room for at least three tokens: two opposites and a category word. Identical version, input and settings give deterministic names; generator changes between versions can change output.
 
-The optional schema-version-1 JSON mapping records original and replacement names. Handle it as a sensitive artifact; it is never embedded into the transformed program. A mapping request rejects original names that are not valid UTF-8.
+The optional schema-version-2 JSON mapping records original and replacement names and the chosen category. Added private symbols have `kind: "decoy"` and `original: null`; random names have `category: null`. Handle the mapping as a sensitive artifact; it is never embedded into the transformed program. A mapping request rejects original names that are not valid UTF-8.
 
 ## Safety model and limits
 
 Only private/internal definitions are candidates. External or weak symbols, declarations, reserved `llvm.`/`__` names, COMDAT members, explicitly sectioned symbols and alias targets are skipped. Modules containing inline assembly or LLVM's raw assembler-name prefix are skipped. Names appearing in constant byte strings, including nested aggregates, are not changed. `--analyze` reports eligibility and reasons.
 
-These checks cannot prove arbitrary equivalence: a name might be constructed at runtime or referenced by encoded data, metadata, external files or target-specific mechanisms. Independently audit such programs and test their actual link and dynamic-loading boundaries. Debug metadata may retain original names. Optimizations, LTO, object format, linker settings and stripping affect whether renamed symbols survive. LLVM verification confirms structural validity, not behavioral equivalence.
+These checks cannot prove arbitrary equivalence: a name might be constructed at runtime or referenced by encoded data, metadata, external files or target-specific mechanisms. Path checks assume that other processes do not change paths concurrently while MISLEAD is running. Independently audit such programs and test their actual link and dynamic-loading boundaries. Debug metadata may retain original names. Optimizations, LTO, object format, linker settings and stripping affect whether renamed symbols survive. LLVM verification confirms structural validity, not behavioral equivalence.
 
 ## Research and tests
 
@@ -101,4 +234,4 @@ Offline model results use `{"schema_version":1,"results":[{"variant":"mixed","ex
 
 The test suite covers actual CLI and plugin execution, deterministic mappings, path aliases, unsafe symbol cases, multi-module linking, optimization, LTO, C++ exceptions, sanitizers and observable process/file output. These tests do not prove equivalence for every program. GitHub Actions is configured for Linux x86-64/arm64 and macOS arm64; its hosted runs require a published repository.
 
-MIT licensed. No telemetry, cloud service or proprietary model is required.
+MIT licensed.

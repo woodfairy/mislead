@@ -17,7 +17,11 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    mislead::files::ensure_distinct(&[&args.input, &args.output])?;
+    use mislead::files::Location;
+    mislead::files::ensure_distinct(
+        &[Location::File(&args.input)],
+        &[Location::File(&args.output)],
+    )?;
     let input = serde_json::from_slice(&fs::read(&args.input)?)?;
     let result = mislead::evaluation::summarize(input)?;
     let mut bytes = serde_json::to_vec_pretty(&result)?;

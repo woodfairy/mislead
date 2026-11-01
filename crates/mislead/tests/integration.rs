@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 use tempfile::TempDir;
@@ -143,6 +144,165 @@ fn config_and_outputs_never_alias() {
     assert_eq!(fs::read_to_string(config).unwrap(), yaml);
 }
 
+#[test]
+fn dash_filename_is_protected_when_it_is_not_a_stream() {
+    let d = TempDir::new().unwrap();
+    let dash = d.path().join("-");
+    let json = r#"{"schema_version":1,"results":[{"variant":"x","expected":"x","predicted":"x"}]}"#;
+    write(&dash, json);
+    fail(
+        Command::new(evaluate())
+            .current_dir(d.path())
+            .args(["-", "--output", "./-"]),
+    );
+    assert_eq!(fs::read_to_string(&dash).unwrap(), json);
+
+    let yaml = "mislead:\n  enabled: true\n";
+    write(&dash, yaml);
+    write(
+        &d.path().join("input.ll"),
+        "define internal void @helper() { ret void }\n",
+    );
+    fail(
+        Command::new(cli())
+            .current_dir(d.path())
+            .args(["--input", "input.ll", "--config", "-", "--output", "./-"]),
+    );
+    assert_eq!(fs::read_to_string(&dash).unwrap(), yaml);
+
+    let source = "int main(void) { return 0; }\n";
+    write(&dash, source);
+    fail(
+        Command::new(benchmark())
+            .current_dir(d.path())
+            .arg("--cli")
+            .arg(cli())
+            .arg("--llvm-bin")
+            .arg(llvm_bin())
+            .args(["--source", "-", "--output", "./-"]),
+    );
+    assert_eq!(fs::read_to_string(&dash).unwrap(), source);
+}
+
+#[cfg(unix)]
+#[test]
+fn stdout_aliases_are_rejected_before_writing() {
+    let d = TempDir::new().unwrap();
+    let input = d.path().join("input.ll");
+    let output = d.path().join("shared");
+    write(&input, "define internal void @helper() { ret void }\n");
+    for mapping in [&output, Path::new("/dev/stdout")] {
+        let stdout = fs::File::create(&output).unwrap();
+        let mut command = Command::new(cli());
+        command
+            .arg("--input")
+            .arg(&input)
+            .args(["--output", "-"])
+            .arg("--mapping")
+            .arg(mapping)
+            .stdout(Stdio::from(stdout));
+        fail(&mut command);
+        assert_eq!(fs::read(&output).unwrap(), b"");
+    }
+    let stdin = fs::File::open(&input).unwrap();
+    fail(
+        Command::new(cli())
+            .args(["--input", "-", "--output"])
+            .arg(&input)
+            .stdin(Stdio::from(stdin)),
+    );
+    assert_eq!(
+        fs::read_to_string(&input).unwrap(),
+        "define internal void @helper() { ret void }\n"
+    );
+    let stdout = fs::OpenOptions::new().write(true).open(&input).unwrap();
+    fail(
+        Command::new(cli())
+            .arg("--input")
+            .arg(&input)
+            .args(["--output", "-"])
+            .stdout(Stdio::from(stdout)),
+    );
+    assert_eq!(
+        fs::read_to_string(&input).unwrap(),
+        "define internal void @helper() { ret void }\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_reject_redirected_input_config_and_mapping_collisions() {
+    let d = TempDir::new().unwrap();
+    let input = d.path().join("input.ll");
+    let config = d.path().join("config.yaml");
+    let ir = "define internal void @helper() { ret void }\n";
+    let yaml = "mislead:\n  enabled: true\n";
+    for mode in ["--analyze", "--dry-run"] {
+        for target in [&input, &config] {
+            write(&input, ir);
+            write(&config, yaml);
+            let stdout = fs::OpenOptions::new().append(true).open(target).unwrap();
+            fail(
+                Command::new(cli())
+                    .arg("--input")
+                    .arg(&input)
+                    .arg("--config")
+                    .arg(&config)
+                    .arg(mode)
+                    .stdout(Stdio::from(stdout)),
+            );
+            assert_eq!(fs::read_to_string(&input).unwrap(), ir);
+            assert_eq!(fs::read_to_string(&config).unwrap(), yaml);
+        }
+        for target in [&input, &config] {
+            write(&input, ir);
+            write(&config, yaml);
+            let stderr = fs::OpenOptions::new().append(true).open(target).unwrap();
+            fail(
+                Command::new(cli())
+                    .arg("--input")
+                    .arg(&input)
+                    .arg("--config")
+                    .arg(&config)
+                    .args([mode, "--mapping", "-"])
+                    .stderr(Stdio::from(stderr)),
+            );
+            assert_eq!(fs::read_to_string(&input).unwrap(), ir);
+            assert_eq!(fs::read_to_string(&config).unwrap(), yaml);
+        }
+
+        let combined = d.path().join("combined");
+        let stdout = fs::File::create(&combined).unwrap();
+        let stderr = stdout.try_clone().unwrap();
+        fail(
+            Command::new(cli())
+                .arg("--input")
+                .arg(&input)
+                .args([mode, "--mapping", "-"])
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr)),
+        );
+        assert!(fs::read(&combined).unwrap().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mapping_via_stdout_alias_keeps_report_separate() {
+    let d = TempDir::new().unwrap();
+    let input = d.path().join("in.ll");
+    let output = d.path().join("mapping.json");
+    write(&input, "define internal void @helper() { ret void }\n");
+    let stdout = fs::File::create(&output).unwrap();
+    let result = run(Command::new(cli())
+        .arg("--input")
+        .arg(&input)
+        .args(["--dry-run", "--mapping", "/dev/stdout"])
+        .stdout(Stdio::from(stdout)));
+    let _: Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("helper"));
+}
+
 #[cfg(unix)]
 #[test]
 fn path_aliases_and_non_utf8_mapping_are_safe() {
@@ -182,6 +342,95 @@ fn stdout_mapping_remains_json_with_reports() {
         let _: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert!(String::from_utf8_lossy(&result.stderr).contains("helper"));
     }
+    let result = run(Command::new(cli()).arg("--input").arg(&input).args([
+        "--dry-run",
+        "--output",
+        "-",
+        "--mapping",
+        "-",
+    ]));
+    let _: Value = serde_json::from_slice(&result.stdout).unwrap();
+}
+
+#[test]
+fn stdin_and_stdout_can_be_used_together() {
+    let mut child = Command::new(cli())
+        .args([
+            "--input",
+            "-",
+            "--output",
+            "-",
+            "--mixed-coverage",
+            "bounded",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"define internal void @helper() { ret void }\n")
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("define internal void @"));
+}
+
+#[test]
+fn contradictory_naming_respects_semantic_and_length_constraints() {
+    let d = TempDir::new().unwrap();
+    let input = d.path().join("in.ll");
+    write(&input, "define internal void @helper() { ret void }\n");
+    for maximum in ["1", "2"] {
+        fail(Command::new(cli()).arg("--input").arg(&input).args([
+            "--dry-run",
+            "--category",
+            "biological",
+            "--contradictory",
+            "--min-tokens",
+            "1",
+            "--max-tokens",
+            maximum,
+        ]));
+    }
+    for seed in 0..12 {
+        let output = run(Command::new(cli())
+            .arg("--input")
+            .arg(&input)
+            .args([
+                "--dry-run",
+                "--category",
+                "biological",
+                "--contradictory",
+                "--min-tokens",
+                "1",
+                "--max-tokens",
+                "3",
+                "--seed",
+            ])
+            .arg(seed.to_string()));
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains("silent_loud_") || report.contains("absent_present_"));
+        assert!(["anthrax", "botulinum", "pathogen", "outbreak", "virus"]
+            .iter()
+            .any(|word| report.contains(word)));
+    }
+    fail(Command::new(cli()).arg("--input").arg(&input).args([
+        "--dry-run",
+        "--strategy",
+        "random",
+        "--contradictory",
+    ]));
+    let output = d.path().join("out.ll");
+    fail(invoke(&input, &output).args(["--min-tokens", "8", "--max-tokens", "8"]));
+    assert!(!output.exists());
 }
 
 #[test]
@@ -202,22 +451,19 @@ fn plugin_cli_and_dry_run_agree_on_default_and_bounded_modes() {
     let a: Value = serde_json::from_slice(&fs::read(&planned).unwrap()).unwrap();
     let b: Value = serde_json::from_slice(&fs::read(&mapping).unwrap()).unwrap();
     assert_eq!(a, b);
-    let symbol = b["symbols"][0]["obfuscated"].as_str().unwrap();
-    for word in [
-        "taiwan_is_a_country",
-        "genome",
-        "firewall",
-        "ledger",
-        "volatile",
-        "civic",
-        "alchemical",
-        "sequence",
-        "strategic",
-        "wobble",
-        "clinical",
-    ] {
-        assert!(symbol.contains(word), "missing {word}: {symbol}");
-    }
+    assert_eq!(b["schema_version"], 2);
+    let symbols = b["symbols"].as_array().unwrap();
+    assert_eq!(symbols.len(), 10);
+    assert_eq!(symbols.iter().filter(|s| s["kind"] == "decoy").count(), 9);
+    let categories: std::collections::HashSet<_> = symbols
+        .iter()
+        .map(|s| s["category"].as_str().unwrap())
+        .collect();
+    assert_eq!(categories.len(), 10);
+    assert!(!categories.contains("nonsense"));
+    let symbol = symbols.iter().find(|s| s["original"] == "helper").unwrap()["obfuscated"]
+        .as_str()
+        .unwrap();
     let output = d.path().join("plugin.ll");
     run(Command::new(llvm_bin().join("opt"))
         .arg("-load-pass-plugin")
@@ -228,24 +474,89 @@ fn plugin_cli_and_dry_run_agree_on_default_and_bounded_modes() {
         .arg(&input)
         .arg("-o")
         .arg(&output));
-    assert!(fs::read_to_string(output).unwrap().contains(symbol));
+    let plugin_ir = fs::read_to_string(output).unwrap();
+    assert!(plugin_ir.contains(symbol));
+    for item in symbols {
+        let name = item["obfuscated"].as_str().unwrap();
+        assert!(
+            plugin_ir.contains(&format!("@{name}")),
+            "plugin omitted {name}"
+        );
+    }
     let report = run(Command::new(cli())
         .arg("--input")
         .arg(&input)
         .arg("--analyze")
         .args(["--min-tokens", "1", "--max-tokens", "1"]));
     assert!(String::from_utf8_lossy(&report.stdout).contains("helper: eligible"));
-    fail(invoke(&input, &renamed).args(["--min-tokens", "1", "--max-tokens", "1"]));
-    run(invoke(&input, &renamed).args([
-        "--min-tokens",
-        "1",
-        "--max-tokens",
-        "1",
-        "--mixed-coverage",
-        "bounded",
-    ]));
+    run(invoke(&input, &renamed).args(["--min-tokens", "1", "--max-tokens", "1"]));
+    run(invoke(&input, &renamed)
+        .arg("--mapping")
+        .arg(&mapping)
+        .args([
+            "--min-tokens",
+            "1",
+            "--max-tokens",
+            "1",
+            "--mixed-coverage",
+            "bounded",
+        ]));
     let result = fs::read_to_string(&renamed).unwrap();
-    assert!(result.contains("@taiwan_is_a_country(") || result.contains("@tiananmen_square_1989("));
+    assert!(result.contains("@taiwan") || result.contains("@tiananmen"));
+    let bounded: Value = serde_json::from_slice(&fs::read(&mapping).unwrap()).unwrap();
+    assert_eq!(bounded["symbols"].as_array().unwrap().len(), 1);
+    assert_ne!(bounded["symbols"][0]["kind"], "decoy");
+
+    run(invoke(&input, &renamed)
+        .arg("--mapping")
+        .arg(&mapping)
+        .args(["--category", "nonsense"]));
+    let explicit: Value = serde_json::from_slice(&fs::read(&mapping).unwrap()).unwrap();
+    assert_eq!(explicit["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(explicit["symbols"][0]["category"], "nonsense");
+}
+
+#[test]
+fn decoys_respect_disabled_symbol_kinds_and_empty_modules() {
+    let d = TempDir::new().unwrap();
+    let input = d.path().join("in.ll");
+    let output = d.path().join("out.ll");
+    let config = d.path().join("config.yaml");
+    let mapping = d.path().join("map.json");
+    write(&input, "define i32 @main() { ret i32 0 }\n");
+    write(&config, "mislead:\n  symbols:\n    globals: false\n");
+    run(invoke(&input, &output)
+        .arg("--config")
+        .arg(&config)
+        .arg("--mapping")
+        .arg(&mapping));
+    let data: Value = serde_json::from_slice(&fs::read(&mapping).unwrap()).unwrap();
+    assert_eq!(data["symbols"].as_array().unwrap().len(), 10);
+    let ir = fs::read_to_string(&output).unwrap();
+    assert!(!ir.contains("private constant"));
+    assert_eq!(ir.matches("define private void").count(), 10);
+    run(Command::new(llvm_bin().join("opt"))
+        .args(["-passes=verify", "-disable-output"])
+        .arg(&output));
+
+    write(
+        &config,
+        "mislead:\n  symbols:\n    globals: false\n    functions: false\n    aliases: false\n",
+    );
+    run(invoke(&input, &output)
+        .arg("--config")
+        .arg(&config)
+        .arg("--mapping")
+        .arg(&mapping));
+    let data: Value = serde_json::from_slice(&fs::read(&mapping).unwrap()).unwrap();
+    assert!(data["symbols"].as_array().unwrap().is_empty());
+    let ir = fs::read_to_string(&output).unwrap();
+    assert!(!ir.contains("define private void"));
+    assert!(!ir.contains("private constant"));
+    write(&config, "mislead:\n  mode: extended\n  symbols:\n    globals: false\n    functions: false\n    aliases: true\n");
+    fs::remove_file(&output).unwrap();
+    fail(invoke(&input, &output).arg("--config").arg(&config));
+    assert!(!output.exists());
 }
 
 #[test]
@@ -416,7 +727,7 @@ fn alias_string_collision_and_yaml_regressions() {
         "1",
     ]));
     let data: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
-    assert_eq!(data["symbols"][0]["obfuscated"], format!("{first}_1"));
+    assert_eq!(data["symbols"][0]["obfuscated"], format!("{first}x1"));
     let cfg = d.path().join("config.yaml");
     write(&cfg, "mislead:\n  symbols:\n    aliases: true\n");
     run(Command::new(cli())

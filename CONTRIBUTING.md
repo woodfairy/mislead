@@ -8,6 +8,6 @@ Install Rust 1.99.1 with rustfmt and Clippy, plus LLVM 23 development libraries 
 LLVM_SYS_231_PREFIX=/path/to/llvm-23 scripts/test-rust.sh
 ```
 
-For Linux with Docker or OrbStack, run `scripts/test-linux.sh`. The image pins its Rust base, Cargo dependencies, Debian snapshot and LLVM package revisions. LLVM's signed package archive can remove old builds, so a fresh build may fail instead of silently selecting a newer toolchain. The CI workflow targets Linux x86-64 and arm64 plus macOS arm64; consult its actual run results before claiming platform support.
+For Linux with Docker, run `scripts/test-linux.sh`. The image pins its Rust base, Cargo dependencies, Debian snapshot and LLVM package revisions. LLVM's signed package archive can remove old builds, so a fresh build may fail instead of silently selecting a newer toolchain. The CI workflow targets Linux x86-64 and arm64 plus macOS arm64; consult its actual run results before claiming platform support.
 
 Mappings reveal original symbol names. Report functional differences with a minimal input, toolchain version, command and expected and actual behavior.

@@ -3,6 +3,7 @@ use inkwell::values::GlobalValue;
 use mislead_llvm_adapter::{identity, inspect, rename_alias, AliasFacts, ModuleFacts};
 
 use crate::config::{Config, ConfigError};
+use crate::labels::CATEGORY_ORDER;
 use crate::naming::NameGenerator;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +11,7 @@ pub enum Kind {
     Function,
     Global,
     Alias,
+    Decoy,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
@@ -17,6 +19,7 @@ impl Kind {
             Self::Function => "function",
             Self::Global => "global",
             Self::Alias => "alias",
+            Self::Decoy => "decoy",
         }
     }
 }
@@ -26,6 +29,7 @@ pub struct Entry {
     pub original: Vec<u8>,
     pub renamed: Option<String>,
     pub kind: Kind,
+    pub category: Option<String>,
     pub reason: Option<&'static str>,
 }
 #[derive(Debug, Default)]
@@ -171,6 +175,7 @@ pub fn transform(
                     original,
                     renamed: None,
                     kind,
+                    category: None,
                     reason,
                 },
             )
@@ -186,23 +191,75 @@ pub fn transform(
         .iter()
         .filter(|(_, entry)| entry.reason.is_none())
         .count();
-    let mut generator = NameGenerator::new(c, eligible)?;
+    let decoys = if c.enabled
+        && !facts.contains_asm
+        && !facts.contains_raw_name
+        && (c.symbols.functions || c.symbols.globals || c.symbols.aliases)
+        && c.naming.strategy == "semantic"
+        && c.naming.category == "mixed"
+        && c.naming.mixed_coverage == "all"
+    {
+        CATEGORY_ORDER.len().saturating_sub(eligible)
+    } else {
+        0
+    };
+    if decoys > 0 && !(c.symbols.functions || c.symbols.globals) {
+        return Err(ConfigError("all-category coverage needs functions or globals enabled for decoys; enable one or use bounded coverage".into()));
+    }
+    let mut generator = NameGenerator::new(c, eligible + decoys)?;
     for (value, entry) in &mut planned {
         if entry.reason.is_none() {
-            let name = generator.next_name(&mut facts.occupied)?;
+            let generated = generator.next_name(&mut facts.occupied)?;
             if !dry_run {
                 if let Some(value) = value {
-                    value.set_name(&name);
-                } else if !rename_alias(module, &entry.original, &name) {
+                    value.set_name(&generated.name);
+                } else if !rename_alias(module, &entry.original, &generated.name) {
                     return Err(ConfigError("alias disappeared while renaming".into()));
                 }
             }
-            entry.renamed = Some(name);
+            entry.renamed = Some(generated.name);
+            entry.category = generated.category;
         }
+    }
+    for _ in 0..decoys {
+        let generated = generator.next_name(&mut facts.occupied)?;
+        if !dry_run {
+            let context = module.get_context();
+            if c.symbols.globals {
+                let byte = context.i8_type();
+                let global = module.add_global(byte, None, &generated.name);
+                global.set_linkage(Linkage::Private);
+                global.set_constant(true);
+                global.set_initializer(&byte.const_zero());
+            } else {
+                let function = module.add_function(
+                    &generated.name,
+                    context.void_type().fn_type(&[], false),
+                    None,
+                );
+                function.set_linkage(Linkage::Private);
+                let entry = context.append_basic_block(function, "entry");
+                let builder = context.create_builder();
+                builder.position_at_end(entry);
+                builder
+                    .build_return(None)
+                    .map_err(|error| ConfigError(format!("cannot build decoy: {error}")))?;
+            }
+        }
+        planned.push((
+            None,
+            Entry {
+                original: Vec::new(),
+                renamed: Some(generated.name),
+                kind: Kind::Decoy,
+                category: generated.category,
+                reason: None,
+            },
+        ));
     }
     Ok(TransformResult {
         entries: planned.into_iter().map(|(_, e)| e).collect(),
-        changed: eligible != 0 && !dry_run,
+        changed: (eligible != 0 || decoys != 0) && !dry_run,
     })
 }
 
@@ -212,19 +269,27 @@ pub fn mapping(c: &Config, result: &TransformResult) -> Result<serde_json::Value
         .iter()
         .filter(|e| e.reason.is_none())
         .collect();
-    entries.sort_by(|a, b| a.original.cmp(&b.original));
+    entries.sort_by(|a, b| {
+        (a.kind == Kind::Decoy)
+            .cmp(&(b.kind == Kind::Decoy))
+            .then_with(|| a.original.cmp(&b.original))
+    });
     let mut symbols = Vec::with_capacity(entries.len());
     for entry in entries {
-        let original = std::str::from_utf8(&entry.original).map_err(|_| {
-            ConfigError("cannot write mapping: original symbol name is not valid UTF-8".into())
-        })?;
+        let original = if entry.kind == Kind::Decoy {
+            None
+        } else {
+            Some(std::str::from_utf8(&entry.original).map_err(|_| {
+                ConfigError("cannot write mapping: original symbol name is not valid UTF-8".into())
+            })?)
+        };
         let renamed = entry
             .renamed
             .as_ref()
             .ok_or_else(|| ConfigError("mapping requires planned names".into()))?;
-        symbols.push(serde_json::json!({"original":original,"obfuscated":renamed,"kind":entry.kind.as_str()}));
+        symbols.push(serde_json::json!({"original":original,"obfuscated":renamed,"kind":entry.kind.as_str(),"category":entry.category}));
     }
-    Ok(serde_json::json!({"schema_version":1,"seed":c.seed,"symbols":symbols}))
+    Ok(serde_json::json!({"schema_version":2,"seed":c.seed,"symbols":symbols}))
 }
 
 #[cfg(test)]

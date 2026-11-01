@@ -89,6 +89,7 @@ fn names(mapping: &Value, field: &str) -> Result<Vec<String>> {
         .ok_or("mapping has no symbols array")?;
     symbols
         .iter()
+        .filter(|s| field != "original" || s.get("kind").and_then(Value::as_str) != Some("decoy"))
         .map(|s| {
             s.get(field)
                 .and_then(Value::as_str)
@@ -97,11 +98,51 @@ fn names(mapping: &Value, field: &str) -> Result<Vec<String>> {
         })
         .collect()
 }
+fn actual_renames(
+    mapping: &Value,
+    ir_names: &HashSet<Vec<u8>>,
+    eligible: &HashSet<String>,
+) -> Result<usize> {
+    let symbols = mapping
+        .get("symbols")
+        .and_then(Value::as_array)
+        .ok_or("mapping has no symbols array")?;
+    let mut count = 0;
+    let mut seen = HashSet::new();
+    let mut seen_targets = HashSet::new();
+    for symbol in symbols {
+        if symbol.get("kind").and_then(Value::as_str) == Some("decoy") {
+            continue;
+        }
+        let original = symbol
+            .get("original")
+            .and_then(Value::as_str)
+            .ok_or("mapping lacks original name")?;
+        let renamed = symbol
+            .get("obfuscated")
+            .and_then(Value::as_str)
+            .ok_or("mapping lacks obfuscated name")?;
+        if eligible.contains(original)
+            && original != renamed
+            && !ir_names.contains(original.as_bytes())
+            && ir_names.contains(renamed.as_bytes())
+            && seen.insert(original)
+            && seen_targets.insert(renamed)
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
 fn execute(args: Args) -> Result<()> {
     let cli = fs::canonicalize(&args.cli)?;
     let bin = fs::canonicalize(&args.llvm_bin)?;
     let source = fs::canonicalize(&args.source)?;
-    mislead::files::ensure_distinct(&[&source, &cli, &args.output])?;
+    use mislead::files::Location;
+    mislead::files::ensure_distinct(
+        &[Location::File(&source), Location::File(&cli)],
+        &[Location::File(&args.output)],
+    )?;
     let dir = tempfile::tempdir()?;
     let d = dir.path();
     let mut records = Vec::new();
@@ -131,6 +172,7 @@ fn execute(args: Args) -> Result<()> {
             .arg(&candidates))?;
         let original: Value = serde_json::from_slice(&fs::read(&candidates)?)?;
         let original_names = names(&original, "original")?;
+        let eligible: HashSet<_> = original_names.iter().cloned().collect();
         let mut baseline: Option<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> = None;
         let mut abi = String::new();
         for variant in ["original", "random", "neutral", "adversarial", "stripped"] {
@@ -138,6 +180,7 @@ fn execute(args: Args) -> Result<()> {
             let mapping = d.join(format!("{variant}.json"));
             let mut rename_time = 0.0;
             let mut selected_names = original_names.clone();
+            let mut applied_mapping = None;
             let current = if matches!(variant, "random" | "neutral" | "adversarial") {
                 let mut command = Command::new(&cli);
                 command
@@ -162,6 +205,7 @@ fn execute(args: Args) -> Result<()> {
                 rename_time = timed(&mut command)?;
                 let data: Value = serde_json::from_slice(&fs::read(&mapping)?)?;
                 selected_names = names(&data, "obfuscated")?;
+                applied_mapping = Some(data);
                 &transformed
             } else {
                 &ir
@@ -238,20 +282,20 @@ fn execute(args: Args) -> Result<()> {
             } else {
                 sorted[sorted.len() / 2]
             };
-            let renamed = if matches!(variant, "random" | "neutral" | "adversarial") {
-                selected_names.len()
-            } else {
-                0
-            };
-            let rate = if renamed > 0 && !original_names.is_empty() {
-                Some(renamed as f64 / original_names.len() as f64)
+            let renamed = applied_mapping
+                .as_ref()
+                .map(|mapping| actual_renames(mapping, &ir_names, &eligible))
+                .transpose()?
+                .unwrap_or(0);
+            let rate = if applied_mapping.is_some() && !eligible.is_empty() {
+                Some(renamed as f64 / eligible.len() as f64)
             } else {
                 None
             };
             records.push(json!({"variant":variant,"debug":debug,"binary_bytes":exe_bytes.len(),
                 "frontend_seconds_single":frontend,"rename_seconds_single":rename_time,"object_seconds_single":object_time,"link_seconds_single":link_time,
                 "runtime_seconds":{"samples":samples,"median":median},"equivalent_stdout_stderr_exit":equivalent,
-                "object_external_symbols_equal_baseline":abi_equal,"eligible_renamed":renamed,"eligible_candidates":original_names.len(),"all_reported_symbols":total,
+                "object_external_symbols_equal_baseline":abi_equal,"eligible_renamed":renamed,"eligible_candidates":eligible.len(),"all_reported_symbols":total,
                 "rename_success_rate":rate,"inspected_identifiers":selected_names,
                 "object_symbol_table":object_symbols.lines().collect::<Vec<_>>(),"executable_symbol_table":exe_symbols.lines().collect::<Vec<_>>(),
                 "identifier_visibility":{"ir":visible_ir,"object_symbols":visible_object,"executable_symbols":visible_exe,"object_raw_bytes":raw_object,"executable_raw_bytes":raw_exe}}));
@@ -288,5 +332,30 @@ mod tests {
             "symbol with space",
             false
         ));
+    }
+
+    #[test]
+    fn counts_only_observed_changed_eligible_symbols() {
+        let mapping = json!({"symbols": [
+            {"kind":"function","original":"a","obfuscated":"new_a"},
+            {"kind":"function","original":"c","obfuscated":"new_a"},
+            {"kind":"function","original":"b","obfuscated":"b"},
+            {"kind":"function","original":"c","obfuscated":"missing"},
+            {"kind":"decoy","original":null,"obfuscated":"decoy"},
+            {"kind":"function","original":"a","obfuscated":"new_a"},
+            {"kind":"function","original":"unplanned","obfuscated":"other"}
+        ]});
+        let names = [
+            b"new_a".to_vec(),
+            b"b".to_vec(),
+            b"decoy".to_vec(),
+            b"other".to_vec(),
+        ]
+        .into_iter()
+        .collect();
+        let eligible = ["a".to_owned(), "b".to_owned(), "c".to_owned()]
+            .into_iter()
+            .collect();
+        assert_eq!(actual_renames(&mapping, &names, &eligible).unwrap(), 1);
     }
 }
