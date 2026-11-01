@@ -39,6 +39,8 @@ crates/llvm-plugin/*
 crates/llvm-plugin/src/*
 !crates/llvm-plugin/src/lib.rs
 !crates/llvm-plugin/src/bridge.cpp
+!crates/mislead-test/
+!crates/mislead-test/**
 !examples/
 examples/*
 !examples/demo.c

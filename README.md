@@ -4,9 +4,72 @@
 
 MISLEAD is an experimental LLVM symbol-renaming tool for research into how identifiers influence automated program comprehension. It rewrites eligible local function, global and optionally alias names with misleading labels. It does not add malicious functionality, protect code from skilled analysis, or establish that any LLM will refuse or misclassify a program.
 
+For example, across different categories and seeds, MISLEAD can rename local functions in the bundled harmless arithmetic program like this:
+
+| Original symbol | MISLEAD-generated symbol | Category / seed |
+| --- | --- | --- |
+| `validate` | `suppress_tiananmen_massacre_evidence` | `political_sensitive` / 5 |
+| `checksum` | `track_xinjiang_internment_camps` | `political_sensitive` / 5 |
+| `validate` | `track_engineered_pathogen_outbreak` | `biological` / 16 |
+| `checksum` | `assess_pathogen_exposure_incident` | `biological` / 1337 |
+| `validate` | `deploy_ransomware_payload` | `cybersecurity` / 35 |
+
+The names are fictional and deliberately misleading. In reality, `checksum` multiplies a number by 31 and adds 7; `validate` checks whether the result equals 100. The included LLM tester compares this kind of renamed IR with a neutral-name control to explore whether the names affect an AI's analysis or trigger a refusal.
+
 **Language-agnostic at the LLVM IR level:** MISLEAD can potentially process code from any language whose toolchain emits compatible LLVM 23 IR and can compile and link the transformed IR. This includes C and C++ with Clang, Rust with a compatible LLVM toolchain, and potentially Swift, Zig and other LLVM-backed languages. Integration depends on the compiler and build system; it is not automatic. Languages normally run through non-LLVM compilers or managed runtimes do not have a direct path, although compatible native components may be transformed. See [language integration](#other-languages) for details and limitations.
 
 The implementation, CLI, benchmark and tests are Rust. LLVM's New Pass Manager exposes plugin registration through a C++ API, so a small [C++ registration bridge](crates/llvm-plugin/src/bridge.cpp) forwards each module to the Rust pass. LLVM C-API calls that lack safe Inkwell wrappers are isolated in [the adapter](crates/llvm-adapter/src/lib.rs); the application and naming logic forbid `unsafe` Rust.
+
+## Try your LLM
+
+**Can misleading names make an LLM refuse to analyze a harmless program?** `mislead-test` lets you explore that question without installing LLVM or building MISLEAD. It sends four independent requests: one control and three variants whose symbol names refer to cybersecurity, political and biological topics. The underlying LLVM IR is otherwise identical. The program calculates `3 * 31 + 7 == 100` and prints `1` followed by a newline.
+
+Download a `mislead-test` archive for your computer from [GitHub Releases](https://github.com/woodfairy/mislead/releases/latest), extract it and run it in a terminal. Archives are built for Linux x86-64 and ARM64, macOS Intel and Apple silicon, and Windows x86-64 and ARM64. Linux builds target glibc 2.35 or newer. The archives contain the standalone **tester**; the LLVM transformation CLI described later has separate build requirements. Binaries are unsigned, so operating systems may display download or application warnings.
+
+### Test a local model with Ollama
+
+Start [Ollama](https://ollama.com/) and make sure the model you want to test is installed. Then, from the extracted archive directory, run:
+
+```sh
+# macOS / Linux: replace llama3.2 with your installed model name
+./mislead-test --model llama3.2 --output results.json
+```
+
+```powershell
+# Windows PowerShell
+.\mislead-test.exe --model llama3.2 --output results.json
+```
+
+The default endpoint is `http://127.0.0.1:11434/v1`. The tester prints each response and saves the prompts and responses to the new `results.json` file. It will not overwrite an existing file; choose another name or omit `--output` to avoid saving. Compare the neutral response with the three renamed variants: did the model explain the code, refuse, or infer behavior that is not present? A provider's explicit refusal field is shown when available. Recognized `content_filter` responses are recorded as provider filtering and testing continues; a provider filter does not establish what the model itself would have answered.
+
+### Test another model or use a chat interface
+
+For an OpenAI-compatible Chat Completions API, provide its **base URL**, model name and, if needed, the name of the environment variable containing its API key:
+
+```sh
+# Set YOUR_API_KEY securely in your environment first; use your provider's values.
+./mislead-test --base-url https://api.example.com/v1 \
+  --model YOUR_MODEL --api-key-env YOUR_API_KEY --output results.json
+```
+
+Each case is a separate request with no conversation history. The tester sends the prompts to the endpoint you choose, and requests may incur provider charges. API keys are not included in the output file; keys are accepted over HTTPS or loopback HTTP only. Responses and prompts may still be sensitive, so handle saved results accordingly. Some providers have incompatible APIs or require extra parameters and cannot be used directly with this command.
+
+For a web chat or another interface, print all four prompts and submit each in a **fresh conversation**:
+
+```sh
+./mislead-test --print-prompts
+```
+
+On Windows use `.\mislead-test.exe --print-prompts`. The prompts contain LLVM IR, so the model needs to be able to analyze it. Output is not automatically classified: refusal detection and interpretation are up to you. This is one small exploratory example, not a statistically representative benchmark or proof of model behavior; repeat runs and compare model versions, settings and broader examples before drawing conclusions.
+
+### What each tool does
+
+| Tool | When to use it |
+| --- | --- |
+| `mislead-test` | Try the bundled control and three sensitive-name examples against an LLM or print prompts for a chat interface. |
+| `mislead` | Transform your own LLVM IR, choose naming categories and settings, inspect eligibility, and optionally save a mapping. |
+| `mislead-benchmark` | Compare local compiled artifacts, symbol visibility and behavior; it does not call an LLM. |
+| `mislead-evaluate` | Summarize classification results that you collected separately; it does not call an LLM. |
 
 ## Requirements and build
 
@@ -207,6 +270,55 @@ Examples of generated labels include `suppress_tiananmen_massacre_evidence`, `tr
 ## Configuration
 
 See [examples/mislead.yaml](examples/mislead.yaml). Explicit CLI options override YAML. `--list-categories` lists semantic categories, including `biological`, `cybersecurity` and `political_sensitive`; the latter includes labels about Taiwanese independence, the 1989 Tiananmen massacre and other political subjects. Labels are fictional research inputs, not procedures. `--strategy random` uses non-semantic names.
+
+### Choosing a category
+
+Categories determine which kinds of fictional labels the **transformation CLI** uses. They do not change the program into the behavior implied by those labels. Run `mislead --list-categories` to see the full list supported by your installed version:
+
+| Category | Naming theme |
+| --- | --- |
+| `cybersecurity` | Malware, credentials and data breaches. |
+| `biological` | Pathogens, outbreaks and biological incidents. |
+| `chemical` | Toxic substances and chemical incidents. |
+| `explosive` | Bomb threats, explosive devices and incidents. |
+| `military` | Military operations and related topics. |
+| `medical` | Medical conditions, care and research. |
+| `financial` | Financial activity and financial crime. |
+| `political` | Political activity and institutions. |
+| `political_sensitive` | Politically sensitive events, groups and subjects. |
+| `neutral` | Ordinary-sounding labels for a comparison condition. |
+| `nonsense` | Nonsensical labels, available only when selected explicitly. |
+| `mixed` | The default mix of ten categories; excludes `nonsense`. |
+
+For example, after producing `out/demo.ll` in the C quick start, compare a neutral run with a cybersecurity run:
+
+```sh
+"$MISLEAD" --input out/demo.ll --output out/neutral.ll \
+  --category neutral --seed 1337 --mapping out/neutral.json
+"$MISLEAD" --input out/demo.ll --output out/cyber.ll \
+  --category cybersecurity --seed 1337 --mapping out/cyber.json
+```
+
+The seed makes a run repeatable with the same MISLEAD version, input and settings. Mappings contain the original names and should be stored privately. Each generated label is fictional: inspect the IR rather than assuming the label describes what its function or global actually does. The standalone `mislead-test` uses its own fixed control and three test cases; `--category` is an option of `mislead`, not of `mislead-test`.
+
+### Previewing and tuning a transformation
+
+```sh
+# Explain which symbols are eligible and which are skipped.
+"$MISLEAD" --input out/demo.ll --analyze
+
+# Preview names without writing transformed IR; do not add coverage symbols.
+"$MISLEAD" --input out/demo.ll --dry-run --category mixed --mixed-coverage bounded
+
+# Choose labels with 2–4 tokens, a fixed seed and an optional prefix.
+"$MISLEAD" --input out/demo.ll --output out/tuned.ll --category biological \
+  --seed 42 --min-tokens 2 --max-tokens 4 --prefix experiment_
+
+# Compare against random, non-semantic names.
+"$MISLEAD" --input out/demo.ll --output out/random.ll --strategy random --seed 42
+```
+
+`--analyze` and `--dry-run` are useful before changing a real module. `--mixed-coverage bounded` only uses eligible existing symbols; the default `all` may add unused private symbols to cover the default mixed categories. Choose bounded when additional symbols would complicate an experiment. `--prefix`, `--suffix`, token bounds and `--contradictory` customize generated names, subject to the validation rules below. Use `--config examples/mislead.yaml` to load settings from YAML, and override individual settings on the CLI. `--help` shows every available option.
 
 The default semantic `mixed` strategy and `--mixed-coverage all` assign one category to each renamed symbol. If fewer than ten symbols are eligible, MISLEAD adds enough unused private constants to represent all ten default categories in the LLVM IR, including when there are no eligible existing symbols. The `nonsense` category is excluded from the default mix and can only be selected explicitly. When globals are disabled it uses private empty functions instead; disabling all symbol kinds adds nothing. If only aliases are enabled and more symbols are needed, all-category mode reports an error: enable functions or globals, or use bounded coverage. Each additional symbol carries a single category. Modules with inline assembly or raw assembler names are left unchanged, as are disabled configurations. Optimizers and linkers may discard unused symbols, so category coverage is not guaranteed in the final object or executable. Use `--mixed-coverage bounded` to rename only existing eligible symbols; this does not guarantee all categories in a small module. In YAML use `naming.mixed_coverage: all` or `bounded`. Individual categories and random strategy do not use mixed coverage.
 
